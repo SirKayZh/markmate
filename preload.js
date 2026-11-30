@@ -39,7 +39,17 @@ contextBridge.exposeInMainWorld('markmate', {
   onRequestExportHtml: (cb) => ipcRenderer.on('request-export', (e, kind) => { if (kind === 'html') cb(); }),
   onRevealAssetsDir: (cb) => ipcRenderer.on('reveal-assets-dir', () => cb()),
   onConfirmClose: (cb) => ipcRenderer.on('confirm-close', () => cb()),
+  onEditorSuspend: (cb) => ipcRenderer.on('editor-suspend', () => cb()),
+  onEditorResume: (cb) => ipcRenderer.on('editor-resume', () => cb()),
   onCloseActiveTab: (cb) => ipcRenderer.on('close-active-tab', () => cb()),
+  // 帮助菜单入口
+  onShowShortcuts: (cb) => ipcRenderer.on('show-shortcuts', () => cb()),
+  onShowWelcome: (cb) => ipcRenderer.on('show-welcome', () => cb()),
+  // 菜单「打开文件夹…」选定目录后通知渲染层
+  onFolderPicked: (cb) => ipcRenderer.on('folder-picked', (e, data) => cb(data)),
+  // 界面状态 -> 主进程：让菜单勾选与界面保持一致
+  sendModeState: (st) => ipcRenderer.send('mode-state', { focus: !!(st && st.focus), typewriter: !!(st && st.typewriter) }),
+  sendThemeState: (st) => ipcRenderer.send('theme-state', { mode: st && st.mode, style: st && st.style }),
   // 全角符号自动纠正：菜单开关
   onToggleAutocorrect: (cb) => ipcRenderer.on('toggle-autocorrect', () => cb()),
   sendAutocorrectState: (enabled) => ipcRenderer.send('autocorrect-state', !!enabled),
@@ -71,6 +81,7 @@ contextBridge.exposeInMainWorld('markmate', {
     return p;
   },
   rendererReady: () => ipcRenderer.send('renderer-ready'),
+  startupInfo: () => ipcRenderer.invoke('startup-info'),
   setNativeTheme: (mode) => ipcRenderer.send('set-native-theme', mode),
   askCloseConfirm: (opts) => ipcRenderer.invoke('ask-close-confirm', opts || {}),
   askChatEditsConfirm: (count) => ipcRenderer.invoke('ask-chat-edits-confirm', { count }),
@@ -83,8 +94,10 @@ contextBridge.exposeInMainWorld('markmate', {
       buffer: Array.from(new Uint8Array(buf))
     });
   },
-  // 保存已有 buffer 数据的图片（由 openImageDialog 返回）
+  // 保存已有 buffer 数据的图片（粘贴进来、没有磁盘路径的那种）
   saveImageFromBuffer: (name, type, size, buffer) => ipcRenderer.invoke('save-uploaded-image', { name, type, size, buffer }),
+  // 对话框选中的图直接按路径复制，不再把像素读成数组传过 IPC
+  saveImageFromPath: (sourcePath, name) => ipcRenderer.invoke('save-uploaded-image', { sourcePath, name }),
   openFileByPath: (fp) => ipcRenderer.send('open-dropped-file', fp),
   getRecentFiles: () => ipcRenderer.invoke('get-recent-files'),
   listDirectory: (dirPath) => ipcRenderer.invoke('list-directory', dirPath),
@@ -103,12 +116,17 @@ contextBridge.exposeInMainWorld('markmate', {
   revealFileInFinder: (filePath) => ipcRenderer.send('reveal-file-in-finder', filePath),
   // 在 Finder 中打开文件夹
   openFolder: (dirPath) => ipcRenderer.send('open-folder', dirPath),
+  // 弹出「选择文件夹」对话框：返回 { ok:true, dirPath } 或 { ok:false }
+  pickFolder: () => ipcRenderer.invoke('pick-folder'),
+  // 界面缩放：dir 取 -1 / 0 / 1（缩小 / 复位 / 放大），返回 { percent }
+  zoomBy: (dir) => ipcRenderer.invoke('zoom-by', dir),
+  getZoom: () => ipcRenderer.invoke('get-zoom'),
   // 持久化数据：渲染进程同步到主进程 JSON 文件
   syncAppData: (key, items) => ipcRenderer.send('sync-app-data', { key, items }),
   // 持久化数据：渲染进程从主进程 JSON 文件读取
   readAppData: () => ipcRenderer.invoke('read-app-data'),
   // 版本升级（electron-updater）
-  checkUpdate: () => ipcRenderer.invoke('check-update'),
+  checkUpdate: (opts) => ipcRenderer.invoke('check-update', opts),
   onUpdateStatus: (cb) => ipcRenderer.on('update-status', (e, data) => cb(data)),
   startDownloadUpdate: () => ipcRenderer.send('start-download-update'),
   installUpdate: () => ipcRenderer.send('install-update'),

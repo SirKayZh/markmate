@@ -1,6 +1,7 @@
 const { app, BrowserWindow, Menu, dialog, ipcMain, shell, nativeTheme, protocol, session } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const { Readable } = require('stream');
 const { pathToFileURL, fileURLToPath } = require('url');
 const os = require('os');
 
@@ -28,6 +29,19 @@ function createDefaultContext() {
 
 function getWin(id) { return BrowserWindow.getAllWindows().find(w => w.id === id); }
 
+// 把系统/Node 抛出的英文错误翻成大白话（用于弹窗和返回给界面的提示）
+function friendlyError(err) {
+  const code = err && err.code;
+  const msg = (err && err.message) ? String(err.message) : String(err);
+  if (/[\u4e00-\u9fa5]/.test(msg)) return msg.replace(/^Error:\s*/, '');   // 我们自己抛的中文错误原样用
+  if (code === 'ENOENT') return '找不到这个文件或文件夹，可能已被移动或删除了。';
+  if (code === 'EACCES' || code === 'EPERM') return '没有权限读写这个位置，可以换一个文件夹再试。';
+  if (code === 'ENOSPC') return '电脑磁盘空间不够了，清理一些空间后再试。';
+  if (code === 'EBUSY') return '这个文件正被别的程序占用，关掉占用它的程序后再试。';
+  if (code === 'EROFS') return '这个位置是只读的，没法写入，可以换一个位置再试。';
+  return '出了点意外：' + msg.replace(/^Error:\s*/, '');
+}
+
 // ============ 创建窗口 ============
 // 仅用于"app 未就绪 + 无窗口"场景的全局临时变量；
 // 窗口已存在时，待打开路径存在对应 ctx.pendingOpenPath 上，避免多窗口竞态。
@@ -48,7 +62,13 @@ function createWindow(initialTab) {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      // 所见即所得是一整块 contenteditable。开着拼写检查时，每开一个窗口
+      // 系统都会把整篇再扫一遍，几个窗口叠在一起 CPU 和内存一起涨。
+      spellcheck: false,
+      backgroundThrottling: true,
+      // 每个窗口都要编译同一份 vditor。热度检查会让第二个窗口重新解释一遍。
+      v8CacheOptions: 'bypassHeatCheck',
     }
   });
 
@@ -84,6 +104,17 @@ function createWindow(initialTab) {
 
   win.loadFile(path.join(__dirname, 'src', 'index.html'));
 
+  // 恢复上次记住的界面缩放（页面加载完才设置，否则会被重置）
+  win.webContents.on('did-finish-load', () => {
+    try {
+      const lv = loadSavedZoomLevel();
+      if (lv !== 0 && !win.isDestroyed()) win.webContents.setZoomLevel(lv);
+    } catch (err) { console.warn('[MarkMate:zoom]', err); }
+  });
+
+  // 菜单勾选状态跟着当前聚焦窗口走
+  win.on('focus', () => { const c = getContext(win.id); if (c) applyMenuState(c); });
+
   // Windows 上给 body 打 platform 标记（用于 CSS 隐藏 drag-bar 等）
   if (!isMac) {
     win.webContents.on('did-finish-load', () => {
@@ -100,6 +131,7 @@ function createWindow(initialTab) {
     // ctx 与 win 的引用，要等到超时才释放（有 isDestroyed 兜底所以不崩，但是确定性的滞留）。
     const c = getContext(win.id);
     if (c && c._closeTimer) { clearTimeout(c._closeTimer); c._closeTimer = null; }
+    if (c && c._suspendTimer) { clearTimeout(c._suspendTimer); c._suspendTimer = null; }
     deleteContext(win.id);
   });
 
@@ -142,6 +174,34 @@ function createWindow(initialTab) {
       win.close();
     }
   });
+
+  // 后台窗口不再留着整份所见即所得。只开一个窗口、切去别的 App 时不卸，
+  // 免得每次切回来都要重新排版。最小化，或者已经开了第二个窗口，才卸。
+  const SUSPEND_DELAY_MS = 2500;
+  const scheduleEditorSuspend = () => {
+    const c = getContext(win.id);
+    if (!c || win.isDestroyed()) return;
+    if (c._suspendTimer) clearTimeout(c._suspendTimer);
+    c._suspendTimer = setTimeout(() => {
+      c._suspendTimer = null;
+      if (win.isDestroyed() || win.isFocused()) return;
+      const others = BrowserWindow.getAllWindows().some(w => w !== win && !w.isDestroyed());
+      if (!win.isMinimized() && !others) return;
+      try { win.webContents.setBackgroundThrottling(true); } catch (err) { console.warn('[MarkMate]', err); }
+      if (!win.webContents.isDestroyed()) win.webContents.send('editor-suspend');
+    }, win.isMinimized() ? 0 : SUSPEND_DELAY_MS);
+  };
+  const resumeEditor = () => {
+    const c = getContext(win.id);
+    if (c && c._suspendTimer) { clearTimeout(c._suspendTimer); c._suspendTimer = null; }
+    if (win.isDestroyed() || win.webContents.isDestroyed()) return;
+    try { win.webContents.setBackgroundThrottling(false); } catch (err) { console.warn('[MarkMate]', err); }
+    win.webContents.send('editor-resume');
+  };
+  win.on('blur', scheduleEditorSuspend);
+  win.on('minimize', scheduleEditorSuspend);
+  win.on('focus', resumeEditor);
+  win.on('restore', resumeEditor);
 
   return win;
 }
@@ -197,11 +257,11 @@ function formatCodeText(raw, codeLang) {
       return { ok: true, text: out, changed: out !== src };
     }
     if (codeLang === 'yaml') {
-      return { ok: false, text: src, changed: false, error: 'YAML 暂不支持自动格式化（避免引入额外依赖），可手动整理' };
+      return { ok: false, text: src, changed: false, error: 'YAML 文件暂时不支持自动整理缩进，请手动调整' };
     }
-    return { ok: false, text: src, changed: false, error: '不支持该语言的格式化' };
+    return { ok: false, text: src, changed: false, error: '这类文件暂时不支持自动整理缩进' };
   } catch (err) {
-    return { ok: false, text: src, changed: false, error: err && err.message || String(err) };
+    return { ok: false, text: src, changed: false, error: '内容的格式有错误，没法自动整理缩进。请先把编辑区提示的错误改好，再试一次。', detail: err && err.message || String(err) };
   }
 }
 
@@ -230,15 +290,26 @@ async function doOpen() {
   const focusedWin = BrowserWindow.getFocusedWindow();
   if (!focusedWin) return;
   const { canceled, filePaths } = await dialog.showOpenDialog(focusedWin, {
+    title: '打开文件',
     properties: ['openFile'],
     filters: [
-      { name: 'Markdown', extensions: ['md', 'markdown', 'mdown', 'mkd', 'mdtext', 'txt'] },
-      { name: '代码/配置文件', extensions: CODE_EXT_LIST },
+      { name: '文档（.md .txt 等）', extensions: ['md', 'markdown', 'mdown', 'mkd', 'mdtext', 'txt'] },
+      { name: '数据文件（JSON / JSONL / YAML / XML）', extensions: CODE_EXT_LIST },
       { name: '所有文件', extensions: ['*'] }
     ]
   });
   if (canceled || !filePaths.length) return;
   openFileInWindow(focusedWin, filePaths[0]);
+}
+
+// 选择一个文件夹（菜单「打开文件夹…」与渲染层按钮共用）；取消返回 null
+async function pickFolderFor(win) {
+  const opts = { title: '选择要打开的文件夹', buttonLabel: '打开这个文件夹', properties: ['openDirectory'] };
+  const { canceled, filePaths } = (win && !win.isDestroyed())
+    ? await dialog.showOpenDialog(win, opts)
+    : await dialog.showOpenDialog(opts);
+  if (canceled || !filePaths || !filePaths.length) return null;
+  return filePaths[0];
 }
 
 // ============ 智能读取（借鉴 Word "恢复文本转换器"：打不开时降级抢救，而不是直接拒绝）============
@@ -317,8 +388,8 @@ async function openFileInWindow(win, fp) {
     // 异步读取，避免大文件冻结主进程（窗口可继续响应）
     const { text: rawContent, binary, lossy } = await readTextSmart(fp);
     if (binary) {
-      dialog.showErrorBox('无法打开',
-        '“' + path.basename(fp) + '” 看起来是二进制文件（图片、程序或加密文档），\nMarkMate 只能编辑文本文件。');
+      dialog.showErrorBox('这个文件打不开',
+        '“' + path.basename(fp) + '” 看起来不是文字文件（可能是图片、程序或加密文档），\nMarkMate 只能打开文字类的文件。\n\n请换一个文件试试。');
       return;
     }
     const codeLang = detectCodeLang(fp);
@@ -332,13 +403,13 @@ async function openFileInWindow(win, fp) {
       content,
       codeMode: ctx.currentCodeMode,
       // 编码降级恢复的提示由渲染层在状态栏展示，不弹阻断式对话框
-      recoverNote: lossy ? '文件包含损坏的编码字节，已尽力恢复显示（问题字节显示为 \uFFFD）' : ''
+      recoverNote: lossy ? '这个文件里有一小部分文字读不出来，已尽量还原（读不出的地方显示为 \uFFFD）' : ''
     });
     app.addRecentDocument(fp);
     if (win.isMinimized()) win.restore();
     win.focus();
   } catch (err) {
-    dialog.showErrorBox('打开失败', String(err));
+    dialog.showErrorBox('没能打开这个文件', '“' + path.basename(String(fp)) + '”\n' + friendlyError(err) + '\n\n可以确认文件还在原来的位置，再重新打开一次。');
   }
 }
 
@@ -537,21 +608,25 @@ ipcMain.handle('save-content', async (event, { content, saveAs } = {}) => {
     const defaultExt = isCode ? path.extname(ctx.currentFilePath || '') || '.txt' : '.md';
     const defaultName = fp ? path.basename(fp) : ('未命名' + defaultExt);
     const filters = isCode
-      ? [{ name: '代码/配置文件', extensions: CODE_EXT_LIST }, { name: '所有文件', extensions: ['*'] }]
-      : [{ name: 'Markdown', extensions: ['md'] }];
-    const { canceled, filePath } = await dialog.showSaveDialog(win, { defaultPath: defaultName, filters });
-    if (canceled || !filePath) return { saved: false };
+      ? [{ name: '数据文件（JSON / JSONL / YAML / XML）', extensions: CODE_EXT_LIST }, { name: '所有文件', extensions: ['*'] }]
+      : [{ name: '文档（.md）', extensions: ['md'] }];
+    const { canceled, filePath } = await dialog.showSaveDialog(win, {
+      title: saveAs ? '另存为' : '保存文档',
+      message: '选一个位置保存，之后修改会自动存到这个文件里',
+      defaultPath: defaultName, filters
+    });
+    if (canceled || !filePath) return { saved: false, canceled: true };
     fp = filePath;
   }
   if (!saveAs && fileChangedOutside(ctx, fp)) {
     const { response } = await dialog.showMessageBox(win, {
       type: 'warning',
-      buttons: ['取消', '覆盖保存'],
+      buttons: ['取消', '用我的版本覆盖'],
       defaultId: 0,
       cancelId: 0,
-      title: '文件已在外部修改',
-      message: '这个文件在外部被改过',
-      detail: '继续保存会用编辑器里的内容盖掉外部修改。'
+      title: '文件在别处被改过了',
+      message: '这个文件在 MarkMate 之外被修改过',
+      detail: '如果继续保存，会用现在编辑器里的内容替换掉那边的改动。\n不想覆盖的话请点「取消」，再用「另存为…」另存一份。'
     });
     if (response !== 1) return { saved: false, conflict: true };
   }
@@ -564,11 +639,11 @@ ipcMain.handle('save-content', async (event, { content, saveAs } = {}) => {
     await dialog.showMessageBox(win, {
       type: 'error',
       buttons: ['好'],
-      title: '保存失败',
-      message: '没有把内容写进文件',
-      detail: (err && err.message) ? err.message : String(err),
+      title: '没能保存',
+      message: '内容还没有存进文件，请先不要关闭窗口',
+      detail: friendlyError(err) + '\n\n您写的内容还在窗口里，不会丢。可以用「文件 › 另存为…」换一个位置保存。',
     });
-    return { saved: false };
+    return { saved: false, error: friendlyError(err) };
   }
 });
 
@@ -578,16 +653,17 @@ ipcMain.handle('save-text-as', async (event, { content, defaultName, ext } = {})
   if (!win) return { saved: false };
   const e = (ext || 'jsonl').replace(/^\./, '');
   const { canceled, filePath } = await dialog.showSaveDialog(win, {
+    title: '另存为',
     defaultPath: defaultName || ('export.' + e),
-    filters: [{ name: e.toUpperCase(), extensions: [e] }, { name: '所有文件', extensions: ['*'] }],
+    filters: [{ name: e.toUpperCase() + ' 文件', extensions: [e] }, { name: '所有文件', extensions: ['*'] }],
   });
-  if (canceled || !filePath) return { saved: false };
+  if (canceled || !filePath) return { saved: false, canceled: true };
   try {
     atomicWrite(filePath, content, 'utf-8');
     return { saved: true, path: filePath };
   } catch (err) {
-    dialog.showErrorBox('导出失败', String(err));
-    return { saved: false, error: String(err) };
+    dialog.showErrorBox('没能保存这个文件', friendlyError(err) + '\n\n可以换一个位置再试一次。');
+    return { saved: false, error: friendlyError(err) };
   }
 });
 
@@ -608,7 +684,7 @@ ipcMain.handle('auto-save', async (event, { content } = {}) => {
     }
   } catch (err) {
     console.error('[auto-save]', err);
-    return { saved: false, error: String(err) };
+    return { saved: false, error: String(err), friendly: friendlyError(err) };
   }
 });
 
@@ -620,7 +696,8 @@ ipcMain.handle('confirm-overwrite', async (event, { message } = {}) => {
     buttons: ['取消', '仍然保存'],
     defaultId: 0,
     cancelId: 0,
-    message: '确认覆盖整个文件？',
+    title: '确认覆盖',
+    message: '这次改动很大，确定要覆盖整个文件吗？',
     detail: message || '',
   });
   return response === 1; // true = 用户确认保存
@@ -629,9 +706,9 @@ ipcMain.handle('confirm-overwrite', async (event, { message } = {}) => {
 // ============ 格式化 ============
 ipcMain.handle('format-code', async (event, { content } = {}) => {
   const { ctx } = ctxFromEvent(event);
-  if (!ctx || !ctx.currentCodeMode) return { ok: false, error: '当前不是代码文件' };
+  if (!ctx || !ctx.currentCodeMode) return { ok: false, error: '当前打开的不是数据文件，不需要整理缩进' };
   const r = formatCodeText(content, ctx.currentCodeMode.lang);
-  if (!r.ok) return { ok: false, error: r.error || '格式化失败' };
+  if (!r.ok) return { ok: false, error: r.error || '整理缩进没有成功', detail: r.detail };
   return { ok: true, content: r.text, changed: r.changed };
 });
 
@@ -664,7 +741,7 @@ function isPathInsideUserData(p) {
 
 ipcMain.handle('read-version', async (event, { versionPath } = {}) => {
   const { ctx } = ctxFromEvent(event);
-  if (!isPathInsideUserData(versionPath)) return { ok: false, error: 'Invalid version path' };
+  if (!isPathInsideUserData(versionPath)) return { ok: false, error: '找不到这个历史版本' };
   try {
     const raw = fs.readFileSync(versionPath, 'utf-8');
     let content;
@@ -677,7 +754,7 @@ ipcMain.handle('read-version', async (event, { versionPath } = {}) => {
     }
     return { ok: true, content };
   } catch (err) {
-    return { ok: false, error: String(err) };
+    return { ok: false, error: '没能读取这个历史版本：' + friendlyError(err) };
   }
 });
 
@@ -713,7 +790,7 @@ ipcMain.handle('check-draft', async (event) => {
 });
 
 ipcMain.handle('discard-draft', async (event, { draftPath } = {}) => {
-  if (!isPathInsideUserData(draftPath)) return { ok: false, error: 'Invalid draft path' };
+  if (!isPathInsideUserData(draftPath)) return { ok: false, error: '找不到这份草稿' };
   try { if (draftPath && fs.existsSync(draftPath)) fs.unlinkSync(draftPath); return { ok: true }; }
   catch (err) { console.error('[MarkMate:autoSave]', err); return { ok: false }; }
 });
@@ -953,9 +1030,9 @@ ipcMain.handle('ask-chat-edits-confirm', async (event, { count } = {}) => {
     type: 'warning',
     buttons: ['保存', '放弃修改', '取消'],
     defaultId: 0, cancelId: 2,
-    title: '未保存的标注',
-    message: `当前对话视图有 ${count} 条未保存的标注修改`,
-    detail: '切换标签页前是否要保存？选择"放弃修改"将丢失这些编辑。'
+    title: '还有修改没保存',
+    message: `对话视图里有 ${count} 处修改还没有保存`,
+    detail: '切换前要保存这些修改吗？选择「放弃修改」会丢掉这些改动。'
   });
   if (response === 0) return 'save';
   if (response === 1) return 'discard';
@@ -1013,17 +1090,17 @@ function wrapExportHtml(title, bodyHtml, opts = {}) {
 ipcMain.handle('export-html', async (event, { html } = {}) => {
   const { ctx, win } = ctxFromEvent(event);
   if (!win) return { saved: false };
-  const { canceled, filePath } = await dialog.showSaveDialog(win, { defaultPath: exportStem(ctx) + '.html', filters: [{ name: 'HTML', extensions: ['html'] }] });
-  if (canceled || !filePath) return { saved: false };
+  const { canceled, filePath } = await dialog.showSaveDialog(win, { title: '导出为网页', defaultPath: exportStem(ctx) + '.html', filters: [{ name: '网页文件（.html）', extensions: ['html'] }] });
+  if (canceled || !filePath) return { saved: false, canceled: true };
   try { const finalHtml = wrapExportHtml(path.basename(filePath), absolutizeImageSrc(html, docBaseDir(ctx))); atomicWrite(filePath, finalHtml, 'utf-8'); return { saved: true, path: filePath }; }
-  catch (err) { dialog.showErrorBox('导出 HTML 失败', String(err)); return { saved: false }; }
+  catch (err) { dialog.showErrorBox('没能导出为网页', friendlyError(err) + '\n\n可以换一个位置再试一次。'); return { saved: false, error: friendlyError(err) }; }
 });
 
 ipcMain.handle('export-pdf', async (event, { html } = {}) => {
   const { ctx, win } = ctxFromEvent(event);
   if (!win) return { saved: false };
-  const { canceled, filePath } = await dialog.showSaveDialog(win, { defaultPath: exportStem(ctx) + '.pdf', filters: [{ name: 'PDF', extensions: ['pdf'] }] });
-  if (canceled || !filePath) return { saved: false };
+  const { canceled, filePath } = await dialog.showSaveDialog(win, { title: '导出为 PDF', defaultPath: exportStem(ctx) + '.pdf', filters: [{ name: 'PDF 文件', extensions: ['pdf'] }] });
+  if (canceled || !filePath) return { saved: false, canceled: true };
   let pdfWin = null;
   try {
     const fullHtml = wrapExportHtml(path.basename(filePath), absolutizeImageSrc(html, docBaseDir(ctx)));
@@ -1034,17 +1111,17 @@ ipcMain.handle('export-pdf', async (event, { html } = {}) => {
     const data = await pdfWin.webContents.printToPDF({ printBackground: true, pageSize: 'A4', margins: { marginType: 'custom', top: 0.6, bottom: 0.6, left: 0.6, right: 0.6 } });
     atomicWrite(filePath, data);
     return { saved: true, path: filePath };
-  } catch (err) { dialog.showErrorBox('导出 PDF 失败', String(err)); return { saved: false }; }
+  } catch (err) { dialog.showErrorBox('没能导出为 PDF', friendlyError(err) + '\n\n可以换一个位置再试一次。'); return { saved: false, error: friendlyError(err) }; }
   finally { if (pdfWin) try { pdfWin.destroy(); } catch (err) { console.warn('[MarkMate]', err); } }
 });
 
 ipcMain.handle('export-docx', async (event, { buffer } = {}) => {
   const { ctx, win } = ctxFromEvent(event);
   if (!win) return { saved: false };
-  const { canceled, filePath } = await dialog.showSaveDialog(win, { defaultPath: exportStem(ctx) + '.docx', filters: [{ name: 'Word 文档', extensions: ['docx'] }] });
-  if (canceled || !filePath) return { saved: false };
+  const { canceled, filePath } = await dialog.showSaveDialog(win, { title: '导出为 Word', defaultPath: exportStem(ctx) + '.docx', filters: [{ name: 'Word 文档（.docx）', extensions: ['docx'] }] });
+  if (canceled || !filePath) return { saved: false, canceled: true };
   try { atomicWrite(filePath, Buffer.from(buffer)); return { saved: true, path: filePath }; }
-  catch (err) { dialog.showErrorBox('导出 Word 失败', String(err)); return { saved: false }; }
+  catch (err) { dialog.showErrorBox('没能导出为 Word', friendlyError(err) + '\n\n可以换一个位置再试一次。'); return { saved: false, error: friendlyError(err) }; }
 });
 
 // 窗口比文档矮时，按视口高度往下截，再拼成一张图。
@@ -1129,8 +1206,8 @@ async function captureBySlices(expWin, cssW, cssH, checkTimeout) {
 ipcMain.handle('export-png', async (event, { pixelRatio } = {}) => {
   const { ctx, win } = ctxFromEvent(event);
   if (!win) return { saved: false };
-  const { canceled, filePath } = await dialog.showSaveDialog(win, { defaultPath: exportStem(ctx) + '.png', filters: [{ name: 'PNG 图片', extensions: ['png'] }] });
-  if (canceled || !filePath) return { saved: false };
+  const { canceled, filePath } = await dialog.showSaveDialog(win, { title: '导出为长图', defaultPath: exportStem(ctx) + '.png', filters: [{ name: '图片（.png）', extensions: ['png'] }] });
+  if (canceled || !filePath) return { saved: false, canceled: true };
   // 不能用 ipcMain.once：
   // 1) 超时后 once 监听器不会被摘掉。下一次导出时，这个陈旧的监听器会抢先消费掉回复
   //    并被移除，本次的 Promise 永远没人 resolve → 又走超时。从此每次导出都失败，只能重启。
@@ -1158,7 +1235,7 @@ ipcMain.handle('export-png', async (event, { pixelRatio } = {}) => {
     wc.send('request-png-html');
   });
   // null 才是超时。空白文档的正文是空字符串，不能当成没拿到内容。
-  if (html == null) { dialog.showErrorBox('导出长图失败', '获取页面内容超时'); return { saved: false }; }
+  if (html == null) { dialog.showErrorBox('没能导出为长图', '没能及时拿到文档内容，请稍等一会儿再试一次。'); return { saved: false, error: '没能及时拿到文档内容，请稍后再试' }; }
   if (!String(html).trim()) html = '<p><br></p>';
   let expWin = null;
   try {
@@ -1192,7 +1269,7 @@ ipcMain.handle('export-png', async (event, { pixelRatio } = {}) => {
       : await captureBySlices(expWin, targetW, targetH, checkTimeout);
     atomicWrite(filePath, buf);
     return { saved: true, path: filePath };
-  } catch (err) { dialog.showErrorBox('导出长图失败', String(err)); return { saved: false }; }
+  } catch (err) { dialog.showErrorBox('没能导出为长图', friendlyError(err) + '\n\n如果文档很长，可以改用「导出为 PDF」。'); return { saved: false, error: friendlyError(err) }; }
   finally { if (expWin) try { expWin.destroy(); } catch (err) { console.warn('[MarkMate]', err); } }
 });
 
@@ -1213,18 +1290,158 @@ ipcMain.handle('reveal-assets-dir', async (event) => {
 // 不用 role:'zoomIn' 等：其默认 accelerator CmdOrCtrl+Plus 在 Windows 键盘上匹配不到
 // （按 Ctrl++ 实际发送 Ctrl+= 或 Ctrl+Shift+=，'+' 需 Shift 组合），见 issue #1。
 // 改为显式 accelerator + 隐藏别名项，行为等价（zoomLevel 0.5 步进，0 复位）。
+// 缩放档位记在 userData/markmate-data.json 的 zoomLevel 字段里，下次启动、新开窗口都会恢复。
+const ZOOM_MIN = -3, ZOOM_MAX = 5;
+const clampZoom = (lv) => Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, Math.round(lv * 2) / 2));
+const zoomPercent = (lv) => Math.round(Math.pow(1.2, lv) * 100);   // Chromium：缩放系数 = 1.2 ^ 档位
+function loadSavedZoomLevel() {
+  const v = Number(readAppData().zoomLevel);
+  return Number.isFinite(v) ? clampZoom(v) : 0;
+}
+function saveZoomLevel(lv) {
+  try {
+    const d = readAppData();
+    if (d.zoomLevel === lv) return;
+    d.zoomLevel = lv;
+    writeAppData(d);
+  } catch (err) { console.warn('[MarkMate:zoom]', err); }
+}
 const zoomBy = (dir, win) => {
   // 菜单 click 会传入目标窗口；非菜单调用（兜底）用聚焦窗口
   const w = win && !win.isDestroyed() ? win : BrowserWindow.getFocusedWindow();
-  if (!w || w.isDestroyed()) return;
+  if (!w || w.isDestroyed()) return { percent: zoomPercent(loadSavedZoomLevel()) };
   try {
     const lv = w.webContents.getZoomLevel();
-    w.webContents.setZoomLevel(dir === 0 ? 0 : lv + 0.5 * dir);
-  } catch (err) { console.warn('[MarkMate:zoom]', err); }
+    const next = dir === 0 ? 0 : clampZoom(lv + 0.5 * dir);
+    w.webContents.setZoomLevel(next);
+    saveZoomLevel(next);
+    return { percent: zoomPercent(next) };
+  } catch (err) { console.warn('[MarkMate:zoom]', err); return { percent: 100 }; }
 };
+
+ipcMain.handle('zoom-by', (event, dir) => {
+  const w = BrowserWindow.fromWebContents(event.sender);
+  const d = dir === 0 ? 0 : (Number(dir) > 0 ? 1 : -1);
+  return zoomBy(d, w);
+});
+ipcMain.handle('get-zoom', (event) => {
+  const w = BrowserWindow.fromWebContents(event.sender);
+  try { if (w && !w.isDestroyed()) return { percent: zoomPercent(w.webContents.getZoomLevel()) }; } catch (err) { console.warn('[MarkMate:zoom]', err); }
+  return { percent: zoomPercent(loadSavedZoomLevel()) };
+});
+
+// ============ 打开文件夹 ============
+ipcMain.handle('pick-folder', async (event) => {
+  const win = BrowserWindow.fromWebContents(event.sender) || BrowserWindow.getFocusedWindow();
+  try {
+    const dirPath = await pickFolderFor(win);
+    return dirPath ? { ok: true, dirPath } : { ok: false };
+  } catch (err) { console.warn('[MarkMate:pick-folder]', err); return { ok: false }; }
+});
+
+// ============ 更新检查 ============
+// 自动检查（启动后 3 秒，渲染层触发）与手动检查（菜单「检查更新…」/ 界面按钮）共用 runUpdateCheck。
+// 手动检查期间发出的 update-status 都带 manual:true，渲染层据此决定要不要弹提示。
+let _autoUpdater = null;
+let _updateManual = false;
+let _updateTerminalSeen = false;
+function updateFriendlyError(msg) {
+  const m = String(msg || '');
+  if (/ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|net::|timeout|socket|network|offline/i.test(m)) return '暂时连不上更新服务器，请检查网络。不影响正常使用。';
+  if (/404|latest.*\.yml|Cannot find|No published versions/i.test(m)) return '更新服务器上暂时没有找到新版本的信息，不影响正常使用，稍后再试。';
+  if (/403|429|rate limit/i.test(m)) return '更新服务器现在比较忙，请稍后再试，不影响正常使用。';
+  return '这次没能检查更新，不影响正常使用，可以稍后再试。';
+}
+function sendUpdateStatus(payload) {
+  const data = _updateManual ? Object.assign({ manual: true }, payload) : payload;
+  if (_updateManual && payload && payload.status !== 'checking' && payload.status !== 'downloading') _updateTerminalSeen = true;
+  BrowserWindow.getAllWindows().forEach(w => {
+    if (!w.isDestroyed()) w.webContents.send('update-status', data);
+  });
+}
+function getUpdater() {
+  if (_autoUpdater) return _autoUpdater;
+  // 懒加载，避免在 app ready 前访问 app.getVersion()
+  const { autoUpdater } = require('electron-updater');
+  autoUpdater.autoDownload = false;
+  autoUpdater.autoInstallOnAppQuit = true;
+  autoUpdater.on('checking-for-update', () => sendUpdateStatus({ status: 'checking' }));
+  autoUpdater.on('update-available', (info) => sendUpdateStatus({ status: 'available', version: info.version }));
+  autoUpdater.on('update-not-available', () => sendUpdateStatus({ status: 'up-to-date' }));
+  autoUpdater.on('download-progress', (p) => sendUpdateStatus({ status: 'downloading', percent: p.percent, transferred: p.transferred, total: p.total }));
+  autoUpdater.on('update-downloaded', () => sendUpdateStatus({ status: 'downloaded' }));
+  autoUpdater.on('error', (err) => {
+    const message = err && err.message || String(err);
+    sendUpdateStatus({ status: 'error', error: message, friendly: updateFriendlyError(message) });
+  });
+  _autoUpdater = autoUpdater;
+  return autoUpdater;
+}
+async function runUpdateCheck(opts) {
+  const manual = !!(opts && opts.manual);
+  const updater = getUpdater();
+  if (manual) { _updateManual = true; _updateTerminalSeen = false; }
+  try {
+    const result = await updater.checkForUpdates();
+    const hasUpdate = !!(result && result.updateInfo && result.updateInfo.version !== app.getVersion());
+    const version = result && result.updateInfo && result.updateInfo.version;
+    // 手动检查却没收到任何结论（例如刚好有一次自动检查在进行、或开发模式跳过检查）时补发一条，保证用户一定看到结果
+    if (manual && !_updateTerminalSeen) sendUpdateStatus(hasUpdate ? { status: 'available', version } : { status: 'up-to-date' });
+    return { hasUpdate, version };
+  } catch (err) {
+    const message = err && err.message || String(err);
+    const friendly = updateFriendlyError(message);
+    if (manual && !_updateTerminalSeen) sendUpdateStatus({ status: 'error', error: message, friendly });
+    return { hasUpdate: false, error: message, friendly };
+  } finally {
+    if (manual) _updateManual = false;
+  }
+}
+ipcMain.handle('check-update', async (event, opts) => runUpdateCheck(opts && typeof opts === 'object' ? opts : undefined));
+
+// ============ 菜单勾选状态同步 ============
+// 渲染层把当前「专注 / 打字机 / 明暗 / 排版风格」报上来，这里直接改菜单项的勾选（不重建菜单，快捷键不受影响）。
+// 状态记在窗口上下文里，窗口重新获得焦点时再套用一次，多窗口下勾选始终跟着当前窗口走。
+const THEME_MODE_IDS = ['light', 'dark', 'system'];
+const STYLE_THEME_IDS = ['default', 'github', 'night', 'sepia', 'slate'];
+function applyMenuState(ctx) {
+  try {
+    const menu = Menu.getApplicationMenu();
+    if (!menu || !ctx) return;
+    const setChecked = (id, v) => { const it = menu.getMenuItemById(id); if (it) it.checked = !!v; };
+    const m = ctx.modeState;
+    if (m) { setChecked('menu-focus', m.focus); setChecked('menu-typewriter', m.typewriter); }
+    const t = ctx.themeState;
+    if (t) {
+      if (THEME_MODE_IDS.includes(t.mode)) THEME_MODE_IDS.forEach(k => setChecked('menu-theme-' + k, k === t.mode));
+      if (STYLE_THEME_IDS.includes(t.style)) STYLE_THEME_IDS.forEach(k => setChecked('menu-style-' + k, k === t.style));
+    }
+  } catch (err) { console.warn('[MarkMate:menu-state]', err); }
+}
+function shouldApplyMenuFor(win) {
+  const f = BrowserWindow.getFocusedWindow();
+  return !f || (win && f.id === win.id);
+}
+ipcMain.on('mode-state', (event, st) => {
+  const { ctx, win } = ctxFromEvent(event);
+  if (!ctx || !st || typeof st !== 'object') return;
+  ctx.modeState = { focus: !!st.focus, typewriter: !!st.typewriter };
+  if (shouldApplyMenuFor(win)) applyMenuState(ctx);
+});
+ipcMain.on('theme-state', (event, st) => {
+  const { ctx, win } = ctxFromEvent(event);
+  if (!ctx || !st || typeof st !== 'object') return;
+  ctx.themeState = { mode: String(st.mode || ''), style: String(st.style || '') };
+  if (shouldApplyMenuFor(win)) applyMenuState(ctx);
+});
 
 // ============ 菜单 ============
 function buildMenu() {
+  // 给当前聚焦窗口发一个事件
+  const toFocused = (channel, ...args) => () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send(channel, ...args); };
+  const HELP_URL = 'https://sirkayzh.github.io/markmate/';
+  const FEEDBACK_URL = 'https://sirkayzh.github.io/markmate/feedback.html';
+  const openUrl = (url) => () => { shell.openExternal(url).catch((err) => console.warn('[MarkMate:openExternal]', err)); };
   const template = [
     ...(isMac ? [{
       label: app.name,
@@ -1241,29 +1458,39 @@ function buildMenu() {
     {
       label: '文件',
       submenu: [
-        { label: '新建', accelerator: 'CmdOrCtrl+N', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('file-new'); } },
-        { label: '新建标签页', accelerator: 'CmdOrCtrl+T', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('file-new'); } },
+        { label: '新建文档', accelerator: 'CmdOrCtrl+N', click: toFocused('file-new') },
+        // 「新建标签页」与「新建文档」是同一个功能：菜单里只显示一个，保留 ⌘T 快捷键
+        { label: '新建文档', accelerator: 'CmdOrCtrl+T', visible: false, click: toFocused('file-new') },
         { label: '打开…', accelerator: 'CmdOrCtrl+O', click: doOpen },
-        { label: '快速打开…', accelerator: 'CmdOrCtrl+P', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('quick-open'); } },
+        {
+          label: '打开文件夹…',
+          click: async () => {
+            const w = BrowserWindow.getFocusedWindow();
+            if (!w) return;
+            const dirPath = await pickFolderFor(w);
+            if (dirPath && !w.isDestroyed()) w.webContents.send('folder-picked', { dirPath });
+          }
+        },
+        { label: '快速打开…', accelerator: 'CmdOrCtrl+P', click: toFocused('quick-open') },
         { type: 'separator' },
         { label: '保存', accelerator: 'CmdOrCtrl+S', click: doSave },
         { label: '另存为…', accelerator: 'CmdOrCtrl+Shift+S', click: doSaveAs },
         { type: 'separator' },
-        { label: '关闭标签页', accelerator: 'CmdOrCtrl+W', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('close-active-tab'); } },
+        { label: '关闭标签页', accelerator: 'CmdOrCtrl+W', click: toFocused('close-active-tab') },
         { type: 'separator' },
-        { label: '加入收藏', accelerator: 'CmdOrCtrl+D', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('toggle-favorite'); } },
+        { label: '收藏当前文件', accelerator: 'CmdOrCtrl+D', click: toFocused('toggle-favorite') },
         { type: 'separator' },
-        { label: '历史版本…', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('show-versions'); } },
-        { label: isMac ? '在 Finder 中显示历史目录' : '在文件夹中显示历史目录', click: () => shell.openPath(path.join(app.getPath('userData'), 'history')) },
-        { label: isMac ? '在 Finder 中显示图片目录' : '在文件夹中显示图片目录', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('reveal-assets-dir'); } },
+        { label: '历史版本…', click: toFocused('show-versions') },
+        { label: '打开历史版本所在文件夹', click: () => shell.openPath(path.join(app.getPath('userData'), 'history')) },
+        { label: '打开图片所在文件夹', click: toFocused('reveal-assets-dir') },
         { type: 'separator' },
         {
           label: '导出',
           submenu: [
-            { label: 'PDF…', accelerator: 'CmdOrCtrl+Shift+P', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('request-export', 'pdf'); } },
-            { label: 'HTML…', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('request-export', 'html'); } },
-            { label: 'Word…', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('request-export', 'docx'); } },
-            { label: '长图（PNG）…', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('request-export', 'png'); } }
+            { label: '导出为 PDF…', accelerator: 'CmdOrCtrl+Shift+P', click: toFocused('request-export', 'pdf') },
+            { label: '导出为 Word…', click: toFocused('request-export', 'docx') },
+            { label: '导出为网页（HTML）…', click: toFocused('request-export', 'html') },
+            { label: '导出为长图（PNG）…', click: toFocused('request-export', 'png') }
           ]
         },
         // macOS 的退出在应用菜单里。Windows / Linux 没有那一栏，这里补上，快捷键是 Ctrl+Q。
@@ -1283,40 +1510,42 @@ function buildMenu() {
     {
       label: '视图',
       submenu: [
-        { label: '内容搜索…', accelerator: 'CmdOrCtrl+F', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('show-find'); } },
+        { label: '在本文中查找…', accelerator: 'CmdOrCtrl+F', click: toFocused('show-find') },
         { type: 'separator' },
-        { label: '切换大纲', accelerator: 'CmdOrCtrl+\\', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('toggle-outline'); } },
-        { label: '切换源码面板', accelerator: 'CmdOrCtrl+E', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('toggle-source'); } },
+        { label: '显示/隐藏侧栏', accelerator: 'CmdOrCtrl+\\', click: toFocused('toggle-outline') },
+        { label: '显示/隐藏 Markdown 原文', accelerator: 'CmdOrCtrl+E', click: toFocused('toggle-source') },
         { type: 'separator' },
-        { label: '专注模式', accelerator: 'CmdOrCtrl+Shift+F', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('toggle-focus-mode'); } },
-        { label: '打字机模式', accelerator: 'CmdOrCtrl+Shift+T', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('toggle-typewriter-mode'); } },
+        // 勾选态由渲染层经 mode-state 同步回来
+        { id: 'menu-focus', label: '专注模式', type: 'checkbox', checked: false, accelerator: 'CmdOrCtrl+Shift+F', click: toFocused('toggle-focus-mode') },
+        { id: 'menu-typewriter', label: '打字机模式', type: 'checkbox', checked: false, accelerator: 'CmdOrCtrl+Shift+T', click: toFocused('toggle-typewriter-mode') },
         { type: 'separator' },
         {
-          label: '外观主题',
+          label: '明暗模式',
           submenu: [
-            { label: '亮色', type: 'radio', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('set-theme', 'light'); } },
-            { label: '暗色', type: 'radio', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('set-theme', 'dark'); } },
-            { label: '跟随系统', type: 'radio', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('set-theme', 'system'); } }
+            { id: 'menu-theme-light', label: '浅色', type: 'radio', click: toFocused('set-theme', 'light') },
+            { id: 'menu-theme-dark', label: '深色', type: 'radio', click: toFocused('set-theme', 'dark') },
+            { id: 'menu-theme-system', label: '跟随系统', type: 'radio', checked: true, click: toFocused('set-theme', 'system') }
           ]
         },
-        { label: '切换亮/暗', accelerator: 'CmdOrCtrl+/', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('toggle-theme'); } },
+        { label: '切换浅色/深色', accelerator: 'CmdOrCtrl+/', click: toFocused('toggle-theme') },
         {
-          label: '样式主题',
+          label: '排版风格',
           submenu: [
-            { label: '默认', type: 'radio', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('set-style-theme', 'default'); } },
-            { label: 'GitHub', type: 'radio', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('set-style-theme', 'github'); } },
-            { label: 'Night', type: 'radio', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('set-style-theme', 'night'); } },
-            { label: 'Sepia', type: 'radio', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('set-style-theme', 'sepia'); } },
-            { label: 'Slate', type: 'radio', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('set-style-theme', 'slate'); } }
+            { id: 'menu-style-default', label: '默认', type: 'radio', checked: true, click: toFocused('set-style-theme', 'default') },
+            { id: 'menu-style-github', label: 'GitHub', type: 'radio', click: toFocused('set-style-theme', 'github') },
+            { id: 'menu-style-night', label: '夜间', type: 'radio', click: toFocused('set-style-theme', 'night') },
+            { id: 'menu-style-sepia', label: '护眼米黄', type: 'radio', click: toFocused('set-style-theme', 'sepia') },
+            { id: 'menu-style-slate', label: '石板', type: 'radio', click: toFocused('set-style-theme', 'slate') }
           ]
         },
-        { label: '下一个样式主题', accelerator: 'CmdOrCtrl+Shift+/', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.send('next-style-theme'); } },
+        { label: '下一个排版风格', accelerator: 'CmdOrCtrl+Shift+/', click: toFocused('next-style-theme') },
         { type: 'separator' },
         {
           // 勾选态由渲染层 localStorage 持久化，经 autocorrect-state 同步回来。
           // 广播到所有窗口：开关状态存在共享 localStorage，但各窗口内存里的
           // enabled 是独立变量，只发聚焦窗口会造成多窗口行为不一致。
-          label: '自动纠正全角符号', type: 'checkbox', checked: false,
+          id: 'menu-autocorrect',
+          label: '中文输入法下自动识别 Markdown 符号（＃→#）', type: 'checkbox', checked: false,
           click: () => { BrowserWindow.getAllWindows().forEach(w => { if (!w.isDestroyed()) w.webContents.send('toggle-autocorrect'); }); }
         },
         { type: 'separator' },
@@ -1326,7 +1555,7 @@ function buildMenu() {
         { label: '放大', accelerator: 'CmdOrCtrl+Shift+=', visible: false, click: (mi, w) => zoomBy(1, w) },
         { label: '缩小', accelerator: 'CmdOrCtrl+-', click: (mi, w) => zoomBy(-1, w) },
         { type: 'separator' },
-        { role: 'togglefullscreen', label: '全屏' }, { role: 'toggleDevTools', label: '开发者工具' }
+        { role: 'togglefullscreen', label: '全屏' }
       ]
     },
     {
@@ -1337,9 +1566,31 @@ function buildMenu() {
         // close 这个 role 自带 Ctrl+W，会和「关闭标签页」抢键。关窗口改成 Ctrl+Shift+W。
         { role: 'close', label: '关闭窗口', accelerator: 'CmdOrCtrl+Shift+W' }
       ]
+    },
+    {
+      label: '帮助',
+      ...(isMac ? { role: 'help' } : {}),
+      submenu: [
+        { label: '快捷键一览', click: toFocused('show-shortcuts') },
+        { label: '重新打开欢迎页', click: toFocused('show-welcome') },
+        { label: '使用说明', click: openUrl(HELP_URL) },
+        { type: 'separator' },
+        { label: '检查更新…', click: () => { runUpdateCheck({ manual: true }).catch((err) => console.warn('[MarkMate:update]', err)); } },
+        { label: '反馈问题…', click: openUrl(FEEDBACK_URL) },
+        { type: 'separator' },
+        { label: '高级', submenu: [{ role: 'toggleDevTools', label: '开发者工具（排查问题用）' }] },
+        ...(isMac ? [] : [
+          { type: 'separator' },
+          { role: 'about', label: '关于 MarkMate' },
+        ]),
+      ]
     }
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+  // 重建菜单后，把当前聚焦窗口记着的状态重新套上
+  const fw = BrowserWindow.getFocusedWindow();
+  const fctx = fw && getContext(fw.id);
+  if (fctx) applyMenuState(fctx);
 }
 
 // ============ IPC: 文件拖入 / 双击打开 ============
@@ -1359,6 +1610,14 @@ app.on('open-file', (event, fp) => { event.preventDefault(); openFile(fp); });
 ipcMain.on('open-dropped-file', (event, fp) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   if (win) openFileInWindow(win, fp);
+});
+
+// 渲染进程起来之后先问一句：是不是马上要打开文件。
+// 是的话不要先排版欢迎页再拆掉，那一次 vditor 初始化（含 3.8MB 的 lute）是白做的。
+ipcMain.handle('startup-info', (event) => {
+  const { ctx } = ctxFromEvent(event);
+  const pendingFile = !!((ctx && (ctx.pendingOpenPath || ctx._initialTab)) || _pendingOpenPathGlobal);
+  return { pendingFile };
 });
 
 // ============ IPC: 渲染进程就绪 ============
@@ -1407,14 +1666,11 @@ nativeTheme.on('updated', broadcastNativeTheme);
 
 // ============ IPC: 全角符号自动纠正状态（菜单 checkbox 同步）============
 ipcMain.on('autocorrect-state', (event, enabled) => {
-  const menu = Menu.getApplicationMenu();
-  if (!menu) return;
-  for (const top of menu.items) {
-    if (!top.submenu) continue;
-    for (const item of top.submenu.items) {
-      if (item.label === '自动纠正全角符号') { item.checked = !!enabled; return; }
-    }
-  }
+  try {
+    const menu = Menu.getApplicationMenu();
+    const item = menu && menu.getMenuItemById('menu-autocorrect');
+    if (item) item.checked = !!enabled;
+  } catch (err) { console.warn('[MarkMate:menu-state]', err); }
 });
 
 // ============ IPC: Tab 激活通知 ============
@@ -1495,16 +1751,14 @@ ipcMain.handle('open-image-dialog', async (event) => {
     filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp', 'svg', 'tiff', 'ico'] }]
   });
   if (canceled || !filePaths.length) return { canceled: true, files: [] };
-  const files = filePaths.map(fp => {
-    try {
-      const buf = fs.readFileSync(fp);
-      return { name: path.basename(fp), type: `image/${(path.extname(fp) || 'png').replace('.', '')}`, size: buf.length, buffer: Array.from(buf) };
-    } catch (e) { return null; }
-  }).filter(Boolean);
+  // 只回路径。以前把整张图读成数字数组再过 IPC，一张 5MB 的图会胀成几十 MB，
+  // 多选几张就把窗口卡住。复制发生在 save-uploaded-image。
+  const files = filePaths.map(fp => ({ name: path.basename(fp), path: fp }));
   return { canceled: false, files };
 });
 
-ipcMain.handle('save-uploaded-image', async (event, { name, type, size, buffer } = {}) => {
+const IMAGE_EXT_RE = /\.(png|jpe?g|gif|bmp|webp|svg|tiff|ico|avif)$/i;
+ipcMain.handle('save-uploaded-image', async (event, { name, type, size, buffer, sourcePath } = {}) => {
   const { ctx } = ctxFromEvent(event);
   try {
     const baseDir = ctx && ctx.currentFilePath
@@ -1512,14 +1766,21 @@ ipcMain.handle('save-uploaded-image', async (event, { name, type, size, buffer }
       : app.getPath('temp');
     const assetsDir = path.join(baseDir, 'assets');
     if (!fs.existsSync(assetsDir)) fs.mkdirSync(assetsDir, { recursive: true });
-    const ext = path.extname(name) || '.png';
-    const stem = path.basename(name, ext).replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]/g, '_').slice(0, 40) || 'image';
+    const fromDisk = typeof sourcePath === 'string' && sourcePath && IMAGE_EXT_RE.test(sourcePath);
+    const ext = path.extname(fromDisk ? sourcePath : (name || '')) || '.png';
+    const stem = path.basename(fromDisk ? sourcePath : (name || 'image'), ext).replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]/g, '_').slice(0, 40) || 'image';
     const ts = Date.now();
     let filename = `${stem}${ext}`;
     let fullPath = path.join(assetsDir, filename);
     if (fs.existsSync(fullPath)) { filename = `${stem}_${ts}${ext}`; fullPath = path.join(assetsDir, filename); }
-    const buf = Buffer.from(buffer);
-    atomicWrite(fullPath, buf);
+    if (fromDisk) {
+      if (!fs.existsSync(sourcePath) || !fs.statSync(sourcePath).isFile()) return { url: '', path: '' };
+      fs.copyFileSync(sourcePath, fullPath);
+    } else {
+      if (!buffer) return { url: '', path: '' };
+      const buf = Buffer.from(buffer);
+      atomicWrite(fullPath, buf);
+    }
     const fileUrl = pathToMpmediaUrl(fullPath);
     const relPath = (ctx && ctx.currentFilePath) ? './assets/' + filename : '';
     return { url: fileUrl, relPath, path: fullPath };
@@ -1565,6 +1826,7 @@ protocol.registerSchemesAsPrivileged([
 app.whenReady().then(() => {
   // 回收 userData 里超期 / 失效的快照与草稿（见 pruneUserData 注释）
   pruneUserData();
+  try { session.defaultSession.setSpellCheckerEnabled(false); } catch (err) { console.warn('[MarkMate]', err); }
 
   // ============ Content Security Policy ============
   // 渐进式 CSP：先收紧 connect-src（防数据外泄）与 object-src（防插件），
@@ -1593,44 +1855,8 @@ app.whenReady().then(() => {
   });
 
   // ============ 版本升级（electron-updater）============
-  // 懒加载，避免在 app ready 前访问 app.getVersion()
-  const { autoUpdater } = require('electron-updater');
-  autoUpdater.autoDownload = false;
-  autoUpdater.autoInstallOnAppQuit = true;
-
-  function sendToAll(channel, data) {
-    BrowserWindow.getAllWindows().forEach(w => {
-      if (!w.isDestroyed()) w.webContents.send(channel, data);
-    });
-  }
-
-  autoUpdater.on('checking-for-update', () => {
-    sendToAll('update-status', { status: 'checking' });
-  });
-  autoUpdater.on('update-available', (info) => {
-    sendToAll('update-status', { status: 'available', version: info.version });
-  });
-  autoUpdater.on('update-not-available', () => {
-    sendToAll('update-status', { status: 'up-to-date' });
-  });
-  autoUpdater.on('download-progress', (p) => {
-    sendToAll('update-status', { status: 'downloading', percent: p.percent, transferred: p.transferred, total: p.total });
-  });
-  autoUpdater.on('update-downloaded', () => {
-    sendToAll('update-status', { status: 'downloaded' });
-  });
-  autoUpdater.on('error', (err) => {
-    sendToAll('update-status', { status: 'error', error: err && err.message || String(err) });
-  });
-
-  ipcMain.handle('check-update', async () => {
-    try {
-      const result = await autoUpdater.checkForUpdates();
-      return { hasUpdate: !!(result && result.updateInfo && result.updateInfo.version !== app.getVersion()), version: result && result.updateInfo && result.updateInfo.version };
-    } catch (err) {
-      return { hasUpdate: false, error: err && err.message || String(err) };
-    }
-  });
+  // 检查逻辑见 runUpdateCheck / getUpdater（模块级，菜单「检查更新…」与 check-update 共用）
+  const autoUpdater = getUpdater();
 
   ipcMain.on('start-download-update', () => {
     autoUpdater.downloadUpdate().catch(() => {});
@@ -1673,7 +1899,13 @@ app.whenReady().then(() => {
       if (!/\.(png|jpe?g|gif|svg|webp|bmp|ico|avif)$/i.test(resolved)) {
         return new Response('Forbidden', { status: 403 });
       }
-      const data = fs.readFileSync(resolved);
+      let st;
+      try { st = fs.statSync(resolved); } catch (err) { console.warn('[MarkMate:mpmedia]', err); return new Response('Not Found', { status: 404 }); }
+      if (!st.isFile()) return new Response('Not Found', { status: 404 });
+      // 流式读。整文件 readFileSync 会堵在主进程上，几个带图的窗口会一起卡。
+      const nodeStream = fs.createReadStream(resolved);
+      nodeStream.on('error', (err) => console.warn('[MarkMate:mpmedia]', err));
+      const data = Readable.toWeb(nodeStream);
       const ext = path.extname(resolved).toLowerCase();
       const mime = {
         '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',

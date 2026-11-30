@@ -7,15 +7,27 @@
   <link rel="stylesheet" href="../node_modules/vditor/dist/index.css">
   <link rel="stylesheet" href="../node_modules/prismjs/themes/prism.css">
   <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="styles-data.css">
 </head>
 <body>
   <!-- 顶部拖拽区（macOS 红绿灯下方留白，Windows 由原生标题栏接管 → 不显示） -->
   <div id="drag-bar"></div>
   <!-- 顶部工具按钮区（双平台常驻，与拖拽区解耦，避免 Windows 上随 drag-bar 一起被隐藏） -->
   <div id="toolbar">
-    <button id="find-btn" type="button" title="文档内搜索（⌘F）" aria-label="文档内搜索">
+    <button id="format-code-btn" type="button" title="把内容排整齐，不改数据（仅 JSON / YAML / XML 等可用）" aria-label="整理缩进" style="display:none">整理缩进</button>
+    <div id="export-wrap">
+      <button id="export-btn" type="button" title="导出成 PDF、Word、长图或网页，发给别人" aria-label="导出" aria-haspopup="menu" aria-expanded="false">导出 ▾</button>
+      <div id="export-menu" class="hidden" role="menu">
+        <button type="button" role="menuitem" data-kind="pdf">导出为 PDF 文档</button>
+        <button type="button" role="menuitem" data-kind="docx">导出为 Word 文档</button>
+        <button type="button" role="menuitem" data-kind="png">导出为长图（图片）</button>
+        <button type="button" role="menuitem" data-kind="html">导出为网页</button>
+      </div>
+    </div>
+    <button id="source-toggle" type="button" title="显示/隐藏 Markdown 原文（⌘E）" aria-label="显示/隐藏 Markdown 原文">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+        <rect x="3" y="4" width="8" height="16" rx="1.5"/>
+        <rect x="13" y="4" width="8" height="16" rx="1.5"/>
       </svg>
     </button>
     <button id="favorite-toggle" type="button" title="收藏当前文件（⌘D）" aria-label="收藏当前文件">
@@ -23,14 +35,12 @@
         <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>
       </svg>
     </button>
-    <button id="source-toggle" type="button" title="切换源码面板（⌘E）" aria-label="切换源码面板">
+    <button id="find-btn" type="button" title="在本文中查找（⌘F）" aria-label="在本文中查找">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <rect x="3" y="4" width="8" height="16" rx="1.5"/>
-        <rect x="13" y="4" width="8" height="16" rx="1.5"/>
+        <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
       </svg>
     </button>
-    <button id="format-code-btn" type="button" title="格式化（仅 JSON/XML/YAML 等代码文件可用）" aria-label="格式化代码" disabled>格式化</button>
-    <button id="theme-toggle" type="button" title="切换主题（⌘/）" aria-label="切换主题">
+    <button id="theme-toggle" type="button" title="明暗模式（点击切换：浅色 → 深色 → 跟随系统）" aria-label="明暗模式">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <circle cx="12" cy="12" r="9"/>
         <path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor" stroke="none"/>
@@ -41,7 +51,7 @@
   <!-- Tab 栏 -->
   <div id="tab-bar">
     <div id="tab-bar-content"></div>
-    <button id="tab-new-btn" type="button" title="新建标签页（⌘T）" aria-label="新建标签页">+</button>
+    <button id="tab-new-btn" type="button" title="新建文档（⌘T）" aria-label="新建文档">+</button>
   </div>
 
   <div id="app">
@@ -49,16 +59,16 @@
     <aside id="outline">
       <div class="outline-title">
         <div class="outline-tabs">
-          <button class="outline-tab active" data-tab="files" title="文件管理">📁 文件</button>
-          <button class="outline-tab" data-tab="outline" title="大纲导航">📑 大纲</button>
+          <button class="outline-tab active" data-tab="files" title="文件列表">📁 文件</button>
+          <button class="outline-tab" data-tab="outline" title="文章大纲">📑 大纲</button>
         </div>
-        <button id="outline-toggle" type="button" title="收起侧栏（⌘\）" aria-label="收起侧栏">
+        <button id="outline-toggle" type="button" title="显示/隐藏侧栏（⌘\）" aria-label="显示/隐藏侧栏">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="15 18 9 12 15 6"/></svg>
         </button>
       </div>
       <div id="outline-content" class="hidden">
         <div id="outline-tree" class="outline-tree"></div>
-        <div id="outline-empty" class="outline-empty">暂无标题，先在文档中添加 # / ## 标题</div>
+        <div id="outline-empty" class="outline-empty">还没有标题。在文中输入 # 加空格再写标题，这里就会出现大纲</div>
       </div>
       <div id="files-content">
         <div class="files-search">
@@ -93,29 +103,35 @@
       <div id="code-editor-wrap" style="display:none">
         <pre id="code-highlight" aria-hidden="true"><code></code></pre>
         <textarea id="code-editor" spellcheck="false" autocomplete="off"
-                  wrap="off" placeholder="代码 / 配置文件…"></textarea>
+                  wrap="off" placeholder="在这里输入文字…"></textarea>
       </div>
       <!-- JSON 结构化查看器 -->
       <div id="json-viewer-wrap" style="display:none">
         <div id="json-viewer-toolbar">
           <div class="json-toolbar-left">
-            <button class="json-view-btn active" data-view="tree" title="树形视图">📊 树形</button>
-            <button class="json-view-btn" data-view="chat" title="对话视图（Alpaca / ShareGPT / Messages）">💬 对话</button>
-            <button class="json-view-btn" data-view="raw" title="原始文本编辑">📝 原始</button>
+            <button class="json-view-btn active" data-view="tree" title="树形：一层层展开查看内容（只能看，不能改）">📊 树形</button>
+            <button class="json-view-btn" data-view="chat" title="以聊天气泡的样子查看对话数据，可直接修改文字">💬 对话</button>
+            <button class="json-view-btn" data-view="raw" title="编辑文本：直接修改文件里的文字，改完会自动保存">📝 编辑文本</button>
             <span class="json-toolbar-sep"></span>
             <button id="json-collapse-all" title="全部折叠">⊟ 折叠</button>
             <button id="json-expand-all" title="全部展开">⊞ 展开</button>
-            <span class="json-toolbar-sep"></span>
-            <button id="json-stats-toggle" title="显示/隐藏统计面板">📈 统计</button>
+            <span class="json-toolbar-sep" id="json-sep-stats"></span>
+            <button id="json-stats-toggle" title="显示/隐藏统计面板（条数、字数等概况）">📈 统计</button>
             <button id="json-filter-toggle" title="按字段筛选条目">🔍 筛选</button>
           </div>
           <div class="json-toolbar-right">
             <span id="json-node-count"></span>
-            <button id="chat-discard-btn" title="放弃未保存的标注修改" style="display:none">↩ 放弃</button>
-            <button id="chat-save-btn" title="保存标注修改到原文件" style="display:none">💾 保存</button>
-            <button id="chat-save-next-btn" title="保存当前页并跳到下一页继续标注" style="display:none">下一页 ▶</button>
-            <button id="jsonl-export-btn" title="导出当前结果为新 JSONL 文件" style="display:none">⬇ 导出</button>
+            <button id="chat-discard-btn" title="放弃还没保存的修改" style="display:none">↩ 放弃</button>
+            <button id="chat-save-btn" title="把修改保存到原文件" style="display:none">💾 保存</button>
+            <button id="chat-save-next-btn" title="保存本页修改并跳到下一页" style="display:none">下一页 ▶</button>
+            <button id="jsonl-export-btn" title="把当前显示的这些条目另存成一个新文件，原文件不变" style="display:none">另存筛选结果</button>
           </div>
+        </div>
+        <!-- 树形视图的「想修改内容」提示条（可关闭，记住） -->
+        <div id="json-edit-hint" style="display:none">
+          <span class="json-hint-msg">想修改内容？点右上角【编辑文本】，改完会自动保存</span>
+          <button id="json-edit-hint-go" type="button">去编辑</button>
+          <button id="json-edit-hint-close" type="button" title="不再提示" aria-label="关闭提示">×</button>
         </div>
         <!-- JSON 解析错误提示 -->
         <div id="json-error-bar" style="display:none"></div>
@@ -148,8 +164,8 @@
           <span id="jsonl-page-info">第 1 页</span>
           <button id="jsonl-next">下一页 ▶</button>
           <span class="jsonl-jump-wrap">
-            跳至 <input id="jsonl-jump-input" type="number" min="1" title="页码"> 页
-            <button id="jsonl-jump-btn">Go</button>
+            跳到第 <input id="jsonl-jump-input" type="number" min="1" title="页码"> 页
+            <button id="jsonl-jump-btn">跳转</button>
           </span>
         </div>
       </div>
@@ -159,10 +175,10 @@
 
     <aside id="source-pane" class="hidden">
       <div class="source-title">
-        <span>Markdown 源码</span>
-        <button id="source-close" type="button" title="收起" aria-label="收起源码面板">×</button>
+        <span>Markdown 原文</span>
+        <button id="source-close" type="button" title="收起" aria-label="收起原文面板">×</button>
       </div>
-      <textarea id="source-editor" spellcheck="false" placeholder="Markdown 源码…"></textarea>
+      <textarea id="source-editor" spellcheck="false" placeholder="Markdown 原文…"></textarea>
     </aside>
   </div>
 
@@ -170,17 +186,16 @@
     <span id="status-file">未命名</span>
     <span class="spacer"></span>
     <span id="status-codelang" style="display:none"></span>
+    <span id="status-notice" style="display:none"></span>
     <span id="status-autosave"></span>
     <span id="status-words">0 字</span>
-    <span id="status-cursor">行 1, 列 1</span>
+    <span id="status-cursor" style="display:none">第 1 行，第 1 列</span>
+    <span id="status-zoom" style="display:none">
+      <button id="zoom-out-btn" type="button" title="缩小界面字号" aria-label="缩小界面字号">A−</button>
+      <button id="zoom-reset-btn" type="button" title="恢复默认大小（100%）" aria-label="恢复默认字号">100%</button>
+      <button id="zoom-in-btn" type="button" title="放大界面字号" aria-label="放大界面字号">A＋</button>
+    </span>
   </footer>
-
-  <script src="../node_modules/vditor/dist/index.min.js"></script>
-  <script src="../node_modules/prismjs/prism.js"></script>
-  <script src="../node_modules/prismjs/components/prism-json.min.js"></script>
-  <script src="../node_modules/prismjs/components/prism-yaml.min.js"></script>
-  <script src="../node_modules/prismjs/components/prism-markup.min.js"></script>
-  <script src="../node_modules/html-docx-js/dist/html-docx.js"></script>
 
   <!-- Tab 右键菜单 -->
   <div id="tab-context-menu" class="hidden">
@@ -188,6 +203,7 @@
     <button data-action="close-others">关闭其他标签页</button>
     <button data-action="close-right">关闭右侧标签页</button>
     <button data-action="detach">移到新窗口</button>
+    <button data-action="versions" id="tab-ctx-versions">历史版本…</button>
     <button data-action="reveal" id="tab-ctx-reveal">在文件夹中显示</button>
   </div>
 
@@ -195,7 +211,6 @@
   <div id="file-context-menu" class="hidden">
     <button data-action="open-folder" id="file-ctx-open-folder">在 Finder 中打开</button>
   </div>
-
   <div id="quick-open-overlay" class="hidden">
     <div id="quick-open-panel">
       <input id="quick-open-input" type="text" placeholder="搜索文件名打开…" spellcheck="false" autocomplete="off">
@@ -221,6 +236,7 @@
   </div>
   <div id="find-bar" class="hidden">
     <input id="find-input" type="text" placeholder="在文档中搜索…" spellcheck="false" autocomplete="off">
+    <button id="find-scope-selection" class="find-scope-btn hidden" type="button" title="只在打开查找前选中的内容里找。再点一次改为搜全文">选区</button>
     <div id="find-scope" class="hidden">
       <button id="find-scope-page" class="find-scope-btn active" type="button" title="只搜当前页">本页</button>
       <button id="find-scope-all" class="find-scope-btn" type="button" title="搜索整个文件（含其它页）">全部</button>
@@ -233,8 +249,8 @@
   <div id="versions-overlay" class="hidden">
     <div id="versions-panel">
       <div class="versions-head">
-        <span>历史版本</span>
-        <button id="versions-close" type="button">×</button>
+        <span>历史版本（可找回之前的内容）</span>
+        <button id="versions-close" type="button" title="关闭" aria-label="关闭">×</button>
       </div>
       <div class="versions-body">
         <div id="versions-list"></div>
@@ -250,19 +266,30 @@
     </div>
   </div>
   <div id="draft-banner" class="hidden">
-    <span>检测到上次未保存的草稿</span>
+    <span>检测到上次没保存的内容</span>
     <button id="draft-restore" type="button">恢复</button>
-    <button id="draft-discard" type="button">忽略</button>
+    <button id="draft-later" type="button" title="先不处理，这份内容不会被删除">以后再说</button>
+    <button id="draft-discard" type="button" title="永久删除这份没保存的内容">删除草稿</button>
+  </div>
+  <div id="shortcuts-overlay" class="hidden">
+    <div id="shortcuts-panel" role="dialog" aria-label="快捷键一览">
+      <div class="shortcuts-head">
+        <span>快捷键一览</span>
+        <button id="shortcuts-close" type="button" title="关闭" aria-label="关闭">×</button>
+      </div>
+      <div id="shortcuts-body"></div>
+    </div>
   </div>
   <div id="update-banner" class="hidden">
     <span id="update-banner-msg">发现新版本</span>
     <button id="update-banner-view" type="button">查看</button>
-    <button id="update-banner-dismiss" type="button">×</button>
+    <button id="update-banner-dismiss" type="button" title="关闭" aria-label="关闭">×</button>
   </div>
 
   <script src="json-tree.js"></script>
   <script src="llm-dataset.js"></script>
   <script src="autocorrect.js"></script>
+  <script src="feel.js"></script>
   <script src="renderer.js"></script>
 </body>
 </html>

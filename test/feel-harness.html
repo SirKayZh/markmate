@@ -1,0 +1,73 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="../node_modules/vditor/dist/index.css">
+  <style>
+    .mp-cjk-gap { display: inline-block; width: 0.25em; }
+  </style>
+</head>
+<body>
+  <div id="vditor"></div>
+  <pre id="out"></pre>
+  <script src="../node_modules/vditor/dist/index.min.js"></script>
+  <script src="../src/feel.js"></script>
+  <script>
+    const report = [];
+    function ok(name, cond, extra) {
+      report.push((cond ? 'PASS ' : 'FAIL ') + name + (extra ? ' ' + extra : ''));
+    }
+    window.__feelReport = () => report.join('\n');
+    const vditor = new Vditor('vditor', {
+      mode: 'wysiwyg',
+      cache: { enable: false },
+      cdn: '../node_modules/vditor',
+      value: '目前通用config.yaml仍是\n\n看 [示例](https://example.com/a) 这里\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n',
+      markdown: { autoSpace: false, mark: true },
+      after() {
+        const root = document.querySelector('.vditor-wysiwyg');
+        Feel.installEditor(root, { onUserChange() {} });
+        Feel.scheduleGaps(root);
+        setTimeout(run, 1100);
+      }
+    });
+
+    function run() {
+      const root = document.querySelector('.vditor-wysiwyg');
+      ok('画面上有中西文空隙', root.querySelectorAll('.mp-cjk-gap').length >= 2, 'n=' + root.querySelectorAll('.mp-cjk-gap').length);
+      const md = Feel.withGapsRemoved(root, () => vditor.getValue());
+      ok('源码不含空隙标记', md.indexOf('mp-cjk-gap') === -1);
+      ok('源码没有被插进空格', md.indexOf('目前通用config.yaml仍是') !== -1, JSON.stringify(md.split('\n')[0]));
+      const link = root.querySelector('a[href="https://example.com/a"]');
+      ok('链接还在', !!link);
+      if (link) {
+        const info = Feel.describeLink(link.getAttribute('href'), document);
+        ok('链接预览是网页', info && info.kind === '网页' && info.title === 'example.com');
+      }
+      const cell = root.querySelector('tbody td');
+      ok('表格单元格在', !!cell);
+      if (cell) {
+        const sel = document.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(cell);
+        range.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        const ev = new Event('paste', { bubbles: true, cancelable: true });
+        ev.clipboardData = {
+          files: [],
+          getData(type) { return type === 'text/plain' ? '甲\t乙\n丙\t丁\n' : ''; }
+        };
+        root.dispatchEvent(ev);
+        const text = root.querySelector('table').innerText.replace(/\s+/g, ' ');
+        ok('粘贴补进了四格', text.indexOf('甲') !== -1 && text.indexOf('丁') !== -1, text);
+        ok('行数变多', root.querySelectorAll('tr').length >= 3, 'tr=' + root.querySelectorAll('tr').length);
+        const md2 = Feel.withGapsRemoved(root, () => vditor.getValue());
+        ok('粘贴后的源码有新格子', md2.indexOf('甲') !== -1 && md2.indexOf('丁') !== -1);
+      }
+      document.getElementById('out').textContent = report.join('\n');
+      window.__feelDone = true;
+    }
+  </script>
+</body>
+</html>

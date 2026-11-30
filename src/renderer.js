@@ -5,11 +5,15 @@ let vditor = null;
 const isMac = window.markmate.platform === 'darwin';
 const isLinux = window.markmate.platform === 'linux';
 document.body.setAttribute('data-platform', window.markmate.platform);
+document.documentElement.spellcheck = false;
+document.body.spellcheck = false;
 // Mac 写成 ⌘F。Windows / Linux 必须是 Ctrl+F，只换成 Ctrl 会黏成 CtrlF。
 const modKey = () => isMac ? '⌘' : 'Ctrl+';
 // XFCE 等桌面把 Alt+Ctrl+L 用来锁屏，这个组合到不了程序里。Linux 改用 Ctrl+Shift+L。
 const formatShortcut = () => isMac ? '⌥⌘L' : (isLinux ? 'Ctrl+Shift+L' : 'Alt+Ctrl+L');
 const modLabel = (shortcut) => shortcut.replace(/⌘/g, modKey());
+// 带 Shift 的组合键：Mac 写 ⇧⌘P，Windows / Linux 写 Ctrl+Shift+P
+const modShiftKey = (k) => isMac ? '⇧⌘' + k : 'Ctrl+Shift+' + k;
 
 // ---- 路径工具（跨平台）----
 // 主进程给的是 Node 原生路径，Windows 下是 C:\Users\x\note.md。
@@ -69,6 +73,12 @@ rewriteShortcutLabels();
 
 let vditorReady = false;
 let pendingValue = null;
+// 窗口落到后台之后拆掉所见即所得。内容留在 tab 上，切回来再装。
+let editorSuspended = false;
+let suspendGen = 0;
+// 从后台恢复时 loadContent 会把脏标记清掉。这一次要留着。
+let preserveDirtyOnce = false;
+let bootFallbackTimer = null;
 let isDirty = false;
 let outlineVisible = true;
 let sourceVisible = false;
@@ -182,84 +192,64 @@ function parseJsonMaybeAsync(raw) {
 
 const WELCOME = `# 欢迎使用 MarkMate
 
-一款 **类 Typora** 的所见即所得 Markdown 编辑器。直接在这里输入，内容会即时渲染。
+写文章、记笔记，写完一键发给别人。**不用学任何语法**，跟着下面 3 步做就行。
 
-## 基础格式
+## 3 步上手
 
-**粗体**、*斜体*、~~删除线~~、\`行内代码\`、==Markdown 高亮（导出生效）==
+1. **直接打字。** 想要大标题：在一行开头输入 \`#\`，再按一下空格，这一行就变成标题了。
+2. **按 ${modKey()}S 保存。** 选好位置存一次，之后每次修改都会自动保存。改错了也不怕：点窗口底部状态栏里的“已保存”，就能找回之前的内容。
+3. **写完点右上角【导出】。** 可以导出成 PDF 或 Word，直接发给同事、朋友。
 
-## 列表与引用
+除了文章，还能打开 JSON、JSONL、YAML 这类数据文件：点菜单【文件】→【打开】，选中文件就行。
 
-- 无序列表项
-  1. 有序子列表
-  2. 有序子列表
-- 另一个列表项
+## 常用格式
 
-> 这是一级引用
-> > 这是二级嵌套引用
+**粗体**（选中文字，按 ${modKey()}B）、*斜体*（${modKey()}I）、~~删除线~~
 
-## 任务清单
+- 项目列表：在行首输入 \`-\` 再按空格
+- 再来一项
 
-- [x] 已完成任务
-- [x] 另一个已完成
-- [ ] 待办任务
-- [ ] 另一项待办
+1. 编号列表：在行首输入 \`1.\` 再按空格
+2. 再来一项
 
-## 链接
+任务清单（可以点方框打勾）：
 
-[MarkMate GitHub](https://github.com/SirKayZh/markmate)
+- [x] 已完成的事
+- [ ] 还没做的事
 
-## 图片
-
-直接拖拽图片或粘贴截图到编辑器，自动保存到文档同目录的 assets/ 子文件夹。
-
-## 表格
+表格（点上方工具栏里的表格按钮，也能自己插入）：
 
 | 功能 | 快捷键 | 说明 |
 | --- | --- | --- |
-| 新建 | ${modKey()}N | 创建空白文档 |
-| 打开 | ${modKey()}O | 打开 .md 文件 |
+| 新建 | ${modKey()}N | 新建一个空白文档 |
+| 打开 | ${modKey()}O | 打开已有的文件 |
 | 保存 | ${modKey()}S | 保存当前文档 |
-| 大纲 | ${modKey()}\\\\ | 左侧目录展开/收起 |
-| 源码 | ${modKey()}E | 右侧 Markdown 源码 |
-| 主题 | ${modKey()}/ | 亮色 / 暗色 / 系统 |
+| 导出 PDF | ${modShiftKey('P')} | 导出成 PDF 文件 |
+| 查找 | ${modKey()}F | 在本文中查找文字 |
+| 侧栏 | ${modKey()}\\\\ | 显示或隐藏左侧栏 |
 
-## 代码块（行号 + 100+ 语言高亮）
+## 进阶（可先不看）
 
-\`\`\`javascript
-function fibonacci(n) {
-  if (n <= 1) return n;
-  return fibonacci(n - 1) + fibonacci(n - 2);
-}
-console.log(fibonacci(10)); // 55
-\`\`\`
+插入图片：直接拖一张图到这里，或者粘贴截图。
+
+公式：行内写 $E = mc^2$，单独一段公式这样写：
+
+$$
+\\int_{-\\infty}^{\\infty} e^{-x^2} dx = \\sqrt{\\pi}
+$$
+
+代码：
 
 \`\`\`python
 def greet(name):
-    """向用户问好"""
     return f"你好, {name}!"
 
 print(greet("MarkMate"))
 \`\`\`
 
-## 数学公式（LaTeX / KaTeX）
-
-行内公式：$E = mc^2$
-
-块级公式：
-$$
-\\\\int_{-\\\\infty}^{\\\\infty} e^{-x^2} dx = \\\\sqrt{\\\\pi}
-$$
-
-## 脚注与目录
-
-脚注[^1] 和 \`[toc]\` 目录在导出 HTML 时完整渲染，IR 编辑模式下显示为 Markdown 源码。
-
-[^1]: MarkMate 基于 Vditor 即时渲染引擎 + Electron 桌面框架。
-
 ---
 
-开始你的创作吧 ✍️
+准备好了就新建一个文档，开始写吧 ✍️
 `;
 
 // ============ 多 Tab 管理 ============
@@ -290,6 +280,7 @@ function makeTab({ filePath = null, content = '', codeMode = null } = {}) {
     content: content || '',
     codeMode: codeMode || null,
     dirty: false,
+    savedAt: 0,            // 最近一次成功保存的时间戳（状态栏显示「已保存 22:10」）
     // 编辑器视口
     scrollTop: 0,
     cursorPos: 0,
@@ -423,6 +414,7 @@ async function switchToTab(tabId) {
   restoreTabState(tab);
 
   applyCodeMode(tab.codeMode);
+  syncSidebarForTab(tab);
   if (tab.codeMode) {
     // 恢复 JSON viewer 状态（仅对 json/jsonl 生效）
     if (tab.codeMode.lang === 'jsonl') {
@@ -436,6 +428,7 @@ async function switchToTab(tabId) {
     } else if (tab.codeMode.lang === 'json') {
       if (currentJsonView === 'raw') {
         switchToRawView(tab.content);
+        refreshJsonDiagnostics(tab.content);   // 项数 / 报错条按这个文件重算，不沿用上一个文件的
       } else {
         initJsonView(tab.content, currentJsonView);
       }
@@ -462,6 +455,9 @@ async function switchToTab(tabId) {
   window.markmate.setDirty(tab.dirty);
   statusFile.textContent = tab.displayName;
   updateFavoriteBtn();
+  // 切 Tab 后字数、「行 列」、保存状态都按新文件重算，不沿用上一个文件的
+  updateStats();
+  refreshSaveStatus();
   // 文件列表用防抖刷新，快速切换 tab 时不反复 IPC
   debouncedRefreshFileList();
   scheduleOutlineRefresh();
@@ -560,11 +556,12 @@ function renderTabBar() {
     const dirty = tab.dirty;
     const icon = tab.codeMode ? fileIconForCode(tab.codeMode.lang) : '📝';
     return `<div class="tab-item ${active ? 'active' : ''} ${dirty ? 'dirty' : ''}"
+                 draggable="true"
                  data-tab-id="${escapeAttr(tab.id)}"
                  title="${escapeAttr(tab.filePath || '未命名')}">
       <span class="tab-icon">${icon}</span>
       <span class="tab-name">${escapeHtml(tab.displayName)}</span>
-      <span class="tab-close" data-action="close">×</span>
+      <span class="tab-close" draggable="false" data-action="close" title="${dirty ? '未保存' : '关闭'}">×</span>
     </div>`;
   }).join('');
 }
@@ -575,7 +572,58 @@ function fileIconForCode(lang) {
 }
 
 // Tab 栏事件
-document.getElementById('tab-bar-content').addEventListener('click', (e) => {
+// 标签拖动只改数组顺序，不切换当前文档。
+let draggingTabId = null;
+let tabDragMoved = false;
+let suppressTabClick = false;
+let tabPointerDownEl = null;
+
+function clearTabDropMarkers() {
+  const bar = document.getElementById('tab-bar-content');
+  if (!bar) return;
+  bar.querySelectorAll('.tab-item.drop-before, .tab-item.drop-after').forEach((el) => {
+    el.classList.remove('drop-before', 'drop-after');
+  });
+}
+
+function clearTabDragVisuals() {
+  const bar = document.getElementById('tab-bar-content');
+  if (!bar) return;
+  bar.querySelectorAll('.tab-item.dragging, .tab-item.drop-before, .tab-item.drop-after').forEach((el) => {
+    el.classList.remove('dragging', 'drop-before', 'drop-after');
+  });
+}
+
+function armSuppressTabClick() {
+  suppressTabClick = true;
+  setTimeout(() => { suppressTabClick = false; }, 50);
+}
+
+// 源 tab 在目标左边时，先摘掉再插，插入下标要减 1。
+function reorderDraggedTab(targetEl, clientX) {
+  const from = tabs.findIndex(t => t.id === draggingTabId);
+  const to = targetEl ? tabs.findIndex(t => t.id === targetEl.dataset.tabId) : -1;
+  if (from < 0 || to < 0) return false;
+  const rect = targetEl.getBoundingClientRect();
+  const after = clientX >= rect.left + rect.width / 2;
+  let insertAt = after ? to + 1 : to;
+  if (from < insertAt) insertAt -= 1;
+  if (insertAt === from) return false;
+  const [tab] = tabs.splice(from, 1);
+  tabs.splice(insertAt, 0, tab);
+  return true;
+}
+
+const tabBarContent = document.getElementById('tab-bar-content');
+
+tabBarContent.addEventListener('click', (e) => {
+  // 拖完松手会补一次 click，不能当成切换
+  if (suppressTabClick) {
+    suppressTabClick = false;
+    e.preventDefault();
+    e.stopPropagation();
+    return;
+  }
   // 关闭按钮
   const closeBtn = e.target.closest('[data-action="close"]');
   if (closeBtn) {
@@ -592,7 +640,8 @@ document.getElementById('tab-bar-content').addEventListener('click', (e) => {
 });
 
 // Tab 中键关闭
-document.getElementById('tab-bar-content').addEventListener('mousedown', (e) => {
+tabBarContent.addEventListener('mousedown', (e) => {
+  tabPointerDownEl = e.target;
   if (e.button !== 1) return; // 中键
   const tabEl = e.target.closest('.tab-item');
   if (tabEl) {
@@ -600,6 +649,78 @@ document.getElementById('tab-bar-content').addEventListener('mousedown', (e) => 
     closeTab(tabEl.dataset.tabId);
   }
 });
+
+tabBarContent.addEventListener('dragstart', (e) => {
+  const tabEl = e.target.closest('.tab-item');
+  if (!tabEl) return;
+  const origin = (tabPointerDownEl && tabPointerDownEl.closest && tabPointerDownEl.closest('.tab-close'))
+    ? tabPointerDownEl
+    : document.elementFromPoint(e.clientX, e.clientY);
+  if (origin && origin.closest && origin.closest('.tab-close')) {
+    e.preventDefault();
+    return;
+  }
+  const tabId = tabEl.dataset.tabId;
+  if (!tabId) return;
+  draggingTabId = tabId;
+  tabDragMoved = false;
+  e.dataTransfer.effectAllowed = 'move';
+  e.dataTransfer.setData('text/markmate-tab', tabId);
+  e.dataTransfer.setData('text/plain', tabId);
+  tabEl.classList.add('dragging');
+});
+
+tabBarContent.addEventListener('dragover', (e) => {
+  if (!draggingTabId) return;
+  const tabEl = e.target.closest('.tab-item');
+  if (!tabEl || tabEl.dataset.tabId === draggingTabId) {
+    clearTabDropMarkers();
+    return;
+  }
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'move';
+  const rect = tabEl.getBoundingClientRect();
+  const after = e.clientX >= rect.left + rect.width / 2;
+  clearTabDropMarkers();
+  tabEl.classList.add(after ? 'drop-after' : 'drop-before');
+});
+
+tabBarContent.addEventListener('drop', (e) => {
+  if (!draggingTabId) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const tabEl = e.target.closest('.tab-item');
+  const moved = !!(tabEl && tabEl.dataset.tabId !== draggingTabId && reorderDraggedTab(tabEl, e.clientX));
+  if (moved) tabDragMoved = true;
+  clearTabDragVisuals();
+  draggingTabId = null;
+  if (moved) renderTabBar();
+  if (tabDragMoved) armSuppressTabClick();
+});
+
+tabBarContent.addEventListener('dragend', () => {
+  const moved = tabDragMoved;
+  clearTabDragVisuals();
+  draggingTabId = null;
+  tabDragMoved = false;
+  tabPointerDownEl = null;
+  if (moved) armSuppressTabClick();
+});
+
+// 拖出标签栏时取消默认投放，避免 text/plain 的 tab id 写进编辑器。不处理 Files。
+document.addEventListener('dragover', (e) => {
+  if (!draggingTabId || isFileDrag(e)) return;
+  if (e.target.closest && e.target.closest('#tab-bar-content')) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'none';
+}, true);
+document.addEventListener('drop', (e) => {
+  if (!draggingTabId || isFileDrag(e)) return;
+  if (e.target.closest && e.target.closest('#tab-bar-content')) return;
+  e.preventDefault();
+  e.stopPropagation();
+}, true);
 
 // 新建 tab 按钮
 document.getElementById('tab-new-btn').addEventListener('click', () => {
@@ -620,6 +741,8 @@ document.getElementById('tab-bar-content').addEventListener('contextmenu', (e) =
   const tab = getTabById(tabContextMenuTarget);
   const revealBtn = document.getElementById('tab-ctx-reveal');
   if (revealBtn) revealBtn.style.display = (tab && tab.filePath) ? '' : 'none';
+  const versionsBtn = document.getElementById('tab-ctx-versions');
+  if (versionsBtn) versionsBtn.style.display = (tab && tab.filePath) ? '' : 'none';
 
   tabContextMenu.classList.remove('hidden');
   tabContextMenu.style.left = e.clientX + 'px';
@@ -648,6 +771,10 @@ tabContextMenu.addEventListener('click', (e) => {
   if (action === 'close-right') closeRightTabs(tabContextMenuTarget);
   if (action === 'detach' && tab) detachTabToNewWindow(tab);
   if (action === 'reveal' && tab && tab.filePath) window.markmate.revealFileInFinder(tab.filePath);
+  if (action === 'versions' && tab && tab.filePath) {
+    const tid = tab.id;
+    (async () => { if (activeTabId !== tid) await switchToTab(tid); if (activeTabId === tid) showVersions(); })();
+  }
   tabContextMenuTarget = null;
 });
 
@@ -728,7 +855,57 @@ window.addEventListener('keydown', (e) => {
 // 大文件加载阈值：超过此大小显示 loading 遮罩，避免白屏
 const LARGE_CONTENT_THRESHOLD = 200 * 1024;  // 200KB
 
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const existing = document.querySelector('script[data-mm-src="' + src + '"]');
+    if (existing && existing.dataset.loaded === '1') { resolve(); return; }
+    if (existing) {
+      existing.addEventListener('load', () => resolve(), { once: true });
+      existing.addEventListener('error', () => reject(new Error(src)), { once: true });
+      return;
+    }
+    const s = document.createElement('script');
+    s.src = src;
+    s.dataset.mmSrc = src;
+    s.onload = () => { s.dataset.loaded = '1'; resolve(); };
+    s.onerror = () => reject(new Error(src));
+    document.body.appendChild(s);
+  });
+}
+let vditorScriptPromise = null;
+function ensureVditorScript() {
+  if (typeof Vditor !== 'undefined') return Promise.resolve();
+  if (!vditorScriptPromise) vditorScriptPromise = loadScript('../node_modules/vditor/dist/index.min.js');
+  return vditorScriptPromise;
+}
+let prismPromise = null;
+function ensurePrism() {
+  if (typeof Prism !== 'undefined') { Prism.manual = true; return Promise.resolve(); }
+  if (!prismPromise) {
+    prismPromise = (async () => {
+      await loadScript('../node_modules/prismjs/prism.js');
+      await loadScript('../node_modules/prismjs/components/prism-json.min.js');
+      await loadScript('../node_modules/prismjs/components/prism-yaml.min.js');
+      await loadScript('../node_modules/prismjs/components/prism-markup.min.js');
+      if (typeof Prism !== 'undefined') Prism.manual = true;
+    })();
+  }
+  return prismPromise;
+}
+let htmlDocxPromise = null;
+function ensureHtmlDocx() {
+  if (typeof htmlDocx !== 'undefined' && htmlDocx.asBlob) return Promise.resolve();
+  if (!htmlDocxPromise) htmlDocxPromise = loadScript('../node_modules/html-docx-js/dist/html-docx.js');
+  return htmlDocxPromise;
+}
+
 function loadContent(value) {
+  if (editorSuspended) {
+    pendingValue = value || '';
+    const tab = getActiveTab();
+    if (tab && !currentCodeMode) tab.content = pendingValue;
+    return;
+  }
   if (vditor && vditorReady) {
     const content = value || '';
     syncingFromSource = true;
@@ -738,10 +915,11 @@ function loadContent(value) {
       if (overlay) overlay.classList.add('show');
       requestAnimationFrame(() => {
         requestAnimationFrame(() => {
-          if (!vditor || !vditorReady) { if (overlay) overlay.classList.remove('show'); return; }
+          if (!vditor || !vditorReady) { preserveDirtyOnce = false; if (overlay) overlay.classList.remove('show'); return; }
           vditor.setValue(content);
           syncingFromSource = false;
-          markDirty(false);
+          if (preserveDirtyOnce) preserveDirtyOnce = false;
+          else markDirty(false);
           updateStats();
           syncSourceFromVditor(true);
           if (overlay) overlay.classList.remove('show');
@@ -749,10 +927,11 @@ function loadContent(value) {
       });
       return;
     }
-    if (!vditor || !vditorReady) return;  // vditor 可能在异步等待中被销毁（快速切 tab）
+    if (!vditor || !vditorReady) { preserveDirtyOnce = false; return; }  // vditor 可能在异步等待中被销毁（快速切 tab）
     vditor.setValue(content);
     syncingFromSource = false;
-    markDirty(false);
+    if (preserveDirtyOnce) preserveDirtyOnce = false;
+    else markDirty(false);
     updateStats();
     syncSourceFromVditor(true);
     return;
@@ -764,6 +943,18 @@ function loadContent(value) {
 let vditorNeedsRebuild = false;
 
 function initVditor(value) {
+  if (editorSuspended) {
+    pendingValue = value || '';
+    return;
+  }
+  if (typeof Vditor === 'undefined') {
+    pendingValue = value || '';
+    ensureVditorScript().then(() => {
+      if (editorSuspended || vditor) return;
+      initVditor(pendingValue == null ? '' : pendingValue);
+    }).catch((err) => console.error('[MarkMate] 编辑器脚本加载失败', err));
+    return;
+  }
   if (vditor) {
     vditor.destroy();
     document.getElementById('vditor').innerHTML = '';
@@ -791,7 +982,7 @@ function initVditor(value) {
       copied: '已复制', copy: '复制', 'delete-column': '删除列',
       'delete-row': '删除行', down: '下', downloadTip: '该浏览器不支持下载功能',
       edit: '编辑', 'edit-mode': '切换编辑模式', emoji: '表情',
-      export: '导出', fileTypeError: '文件类型不允许上传',
+      export: '导出', fileTypeError: '只能插入图片文件',
       footnoteRef: '脚注标识', fullscreen: '全屏切换',
       generate: '生成中', headings: '标题', heading1: '一级标题',
       heading2: '二级标题', heading3: '三级标题', heading4: '四级标题',
@@ -808,12 +999,16 @@ function initVditor(value) {
       row: '行', spin: '旋转', strike: '删除线', table: '表格',
       textIsNotEmpty: '文本（不能为空）', title: '标题',
       tooltipText: '提示文本', undo: '撤销', up: '上', update: '更新',
-      upload: '上传图片或文件', uploadError: '上传错误',
-      uploading: '上传中...', wysiwyg: '所见即所得',
+      upload: '插入图片', uploadError: '图片没能插入',
+      uploading: '正在插入图片…', wysiwyg: '所见即所得',
     },
     toolbar: [
-      'headings', 'bold', 'italic', 'strike', '|',
-      'list', 'ordered-list', 'check', 'quote', 'line', 'code', 'inline-code', '|',
+      'headings', 'bold', 'italic',
+      // 删除线、有序列表的默认提示写着 ⌘D / ⌘O，但这两个快捷键在本软件里分别是「收藏」「打开文件」，提示会误导，所以不显示
+      { name: 'strike', hotkey: '' }, '|',
+      'list', { name: 'ordered-list', hotkey: '' }, 'check', 'quote', 'line',
+      { name: 'code', tip: '代码块（多行代码）' },
+      { name: 'inline-code', tip: '行内代码（一小段代码）' }, '|',
       {
         name: 'insert-link',
         tip: '插入链接',
@@ -824,10 +1019,18 @@ function initVditor(value) {
       'table',
       {
         name: 'insert-image',
-        tip: '上传图片',
+        tip: '插入图片',
         tipPosition: 'n',
-        icon: '<svg><use xlink:href="#vditor-icon-upload"></use></svg>',
+        // vditor 自带图标里没有「图片」，这里画一个，避免云朵图标被误会成「传到网上」
+        icon: '<svg viewBox="0 0 24 24"><path d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z"/></svg>',
         async click() { await handleImageUploadFromDialog(); }
+      },
+      {
+        name: 'insert-formula',
+        tip: '插入公式（如 E = mc²）',
+        tipPosition: 'n',
+        icon: '<span class="mm-tool-formula">∑</span>',
+        click() { handleInsertFormula(); }
       },
       '|',
       'undo', 'redo',
@@ -835,7 +1038,8 @@ function initVditor(value) {
     counter: { enable: false },
     markdown: {
       mark: true, toc: true, footnotes: true,
-      autoSpace: true, fixTermTypo: true,
+      // 中西文间距只画在画面上。Lute 的 autoSpace 会把空格写进源码，所以关掉。
+      autoSpace: false, fixTermTypo: true,
     },
     preview: {
       theme: { current: darkMode ? 'dark' : 'light' },
@@ -854,6 +1058,11 @@ function initVditor(value) {
       if (!syncingFromSource) {
         // 全角语法符号纠正（＊｀＃＿ → *`#_），用户没输全角字符时零开销
         AutoCorrect.correctSelectionTextNode();
+        if (findSelectionOffsets) {
+          findSelectionOffsets = null;
+          updateFindSelectionUI();
+        }
+        Feel.scheduleGaps(document.querySelector('.vditor-wysiwyg'));
         markDirty(true);
         scheduleUpdateStats();
         scheduleSyncSourceFromVditor();
@@ -867,13 +1076,25 @@ function initVditor(value) {
         vditor.setValue(pendingValue);
         syncingFromSource = false;
         pendingValue = null;
-        markDirty(false);
+        if (preserveDirtyOnce) preserveDirtyOnce = false;
+        else markDirty(false);
       }
       updateStats();
       applyEditorTheme();
       syncSourceFromVditor(true);
       scheduleOutlineRefresh();
       initScrollSync();
+      const wys = document.querySelector('.vditor-wysiwyg, .vditor-ir');
+      if (wys) { wys.spellcheck = false; wys.setAttribute('spellcheck', 'false'); }
+      Feel.installEditor(document.querySelector('.vditor-wysiwyg'), {
+        onUserChange() {
+          markDirty(true);
+          scheduleUpdateStats();
+          scheduleSyncSourceFromVditor();
+          scheduleOutlineRefresh();
+        }
+      });
+      Feel.scheduleGaps(document.querySelector('.vditor-wysiwyg'));
       // 隐藏大文件加载遮罩
       const overlay = document.getElementById('loading-overlay');
       if (overlay) overlay.classList.remove('show');
@@ -945,20 +1166,43 @@ function openLinkDialog(textInit, onConfirm) {
 }
 
 // ========= 图片上传 =========
+// 文档还没保存成文件时插图：提醒一次（图片会先放在临时位置）
+function maybeWarnImageUnsaved() {
+  if (currentFilePath) return;
+  let seen = false;
+  try { seen = localStorage.getItem('markmate.hint.imageUnsaved') === '1'; } catch (err) { seen = false; }
+  if (seen) return;
+  try { localStorage.setItem('markmate.hint.imageUnsaved', '1'); } catch (err) { /* ignore */ }
+  showToast(`提示：这篇文档还没保存，图片先放在临时位置。建议先按 ${modKey()}S 把文档保存下来`, { duration: 7000, error: false });
+}
+function imageFailReason(r) {
+  return (r && r.error) ? String(r.error) : '图片没能保存（文件可能被移动了，或所在文件夹没有写入权限）';
+}
 // 工具栏按钮点击：调用 Electron 原生文件对话框选择图片
 async function handleImageUploadFromDialog() {
   try {
     const result = await window.markmate.openImageDialog();
     if (!result || result.canceled || !result.files || !result.files.length) return;
     const fragments = [];
+    let skipped = 0, failedReason = '';
     for (const f of result.files) {
-      if (f.type && !f.type.startsWith('image/')) continue;
-      const saveResult = await window.markmate.saveImageFromBuffer(f.name, f.type, f.size, f.buffer);
-      if (!saveResult || !saveResult.url) continue;
-      const alt = (f.name ? f.name.replace(/\.[^.]+$/, '') : 'image').replace(/[\[\]]/g, '');
+      const label = f.name || f.path || '';
+      if (f.type && !f.type.startsWith('image/')) { skipped++; continue; }
+      if (!f.type && !/\.(png|jpe?g|gif|bmp|webp|svg|tiff|ico|avif)$/i.test(label)) { skipped++; continue; }
+      const saveResult = f.path
+        ? await window.markmate.saveImageFromPath(f.path, f.name)
+        : await window.markmate.saveImageFromBuffer(f.name, f.type, f.size, f.buffer);
+      if (!saveResult || !saveResult.url) { failedReason = imageFailReason(saveResult); continue; }
+      const alt = (f.name ? f.name.replace(/\.[^.]+$/, '') : '图片').replace(/[\[\]]/g, '');
       fragments.push(`![${alt}](${saveResult.url})`);
     }
-    if (!fragments.length) return;
+    if (!fragments.length) {
+      if (failedReason) showToast('图片没能插入：' + failedReason);
+      else if (skipped) showToast('图片没能插入：只能插入图片文件（png、jpg、gif 等）');
+      return;
+    }
+    if (failedReason || skipped) showToast(`有 ${(failedReason ? 1 : 0) + skipped} 张图片没能插入：${failedReason || '不是图片文件'}`);
+    maybeWarnImageUnsaved();
     const md = fragments.join('\n\n');
     if (vditor && typeof vditor.insertValue === 'function') {
       vditor.insertValue(md, true);
@@ -968,6 +1212,7 @@ async function handleImageUploadFromDialog() {
     }
   } catch (err) {
     console.error('[MarkMate] 图片上传失败:', err);
+    showToast('图片没能插入：' + (err && err.message || err));
   }
 }
 
@@ -975,14 +1220,19 @@ async function handleImageUpload(files) {
   if (!files || !files.length) return null;
   try {
     const fragments = [];
+    let failedReason = '';
     for (const file of files) {
       if (file && file.type && !file.type.startsWith('image/')) continue;
       const result = await window.markmate.saveUploadedImage(file);
-      if (!result || !result.url) continue;
-      const alt = (file && file.name ? file.name.replace(/\.[^.]+$/, '') : 'image').replace(/[\[\]]/g, '');
+      if (!result || !result.url) { failedReason = imageFailReason(result); continue; }
+      const alt = (file && file.name ? file.name.replace(/\.[^.]+$/, '') : '图片').replace(/[\[\]]/g, '');
       fragments.push(`![${alt}](${result.url})`);
     }
-    if (!fragments.length) return null;
+    if (!fragments.length) {
+      if (failedReason) showToast('图片没能插入：' + failedReason);
+      return null;
+    }
+    maybeWarnImageUnsaved();
     const md = fragments.join('\n\n');
     if (vditor && typeof vditor.insertValue === 'function') {
       vditor.insertValue(md, true);
@@ -993,7 +1243,22 @@ async function handleImageUpload(files) {
     return null;
   } catch (err) {
     console.error('[MarkMate] 图片上传失败:', err);
-    return `图片插入失败：${err && err.message || err}`;
+    return `图片没能插入：${err && err.message || err}`;
+  }
+}
+
+// ========= 插入公式 =========
+function handleInsertFormula() {
+  try {
+    if (vditor && typeof vditor.insertValue === 'function') {
+      vditor.insertValue('$$\n在这里写公式，例如 E = mc^2\n$$\n', true);
+      markDirty(true);
+      scheduleUpdateStats();
+      scheduleSyncSourceFromVditor();
+    }
+  } catch (err) {
+    console.error('[MarkMate] 插入公式失败:', err);
+    showToast('公式没能插入，请再试一次');
   }
 }
 
@@ -1036,10 +1301,10 @@ function renderOutlineTree() {
   if (!tree) return;
   if (currentCodeMode) {
     tree.innerHTML = '';
-    if (empty) { empty.style.display = 'block'; empty.textContent = '当前文件为代码/配置文件，无章节大纲'; }
+    if (empty) { empty.style.display = 'block'; empty.textContent = '这类文件没有大纲'; }
     return;
   } else if (empty) {
-    empty.textContent = '暂无标题，先在文档中添加 # / ## 标题';
+    empty.textContent = '还没有标题。在文中输入 # 加空格再写标题，这里就会出现大纲';
   }
   const headings = buildHeadingTree();
   if (!headings.length) {
@@ -1121,19 +1386,43 @@ let jumpToastEl = null;
 let jumpToastTimer = null;
 function showJumpToast(span) {
   const txt = (span.textContent || '').trim().slice(0, 40);
-  if (!jumpToastEl) { jumpToastEl = document.createElement('div'); jumpToastEl.id = 'mp-jump-toast'; document.body.appendChild(jumpToastEl); }
-  jumpToastEl.textContent = '已跳转到：' + txt;
-  jumpToastEl.classList.remove('show'); void jumpToastEl.offsetWidth; jumpToastEl.classList.add('show');
-  clearTimeout(jumpToastTimer);
-  jumpToastTimer = setTimeout(() => { jumpToastEl && jumpToastEl.classList.remove('show'); }, 1400);
+  showToast('已跳转到：' + txt, { duration: 1800, error: false });
 }
-function showQuickToast(msg) {
+// 提示条。普通提示停留 2.5 秒，出错类至少 4.5 秒；可带一个动作按钮（如「在文件夹中显示」）。
+function ensureToastEl() {
   if (!jumpToastEl) { jumpToastEl = document.createElement('div'); jumpToastEl.id = 'mp-jump-toast'; document.body.appendChild(jumpToastEl); }
-  jumpToastEl.textContent = msg;
-  jumpToastEl.classList.remove('show'); void jumpToastEl.offsetWidth; jumpToastEl.classList.add('show');
-  clearTimeout(jumpToastTimer);
-  jumpToastTimer = setTimeout(() => { jumpToastEl && jumpToastEl.classList.remove('show'); }, 1400);
+  return jumpToastEl;
 }
+function hideToast() {
+  clearTimeout(jumpToastTimer);
+  if (jumpToastEl) { jumpToastEl.classList.remove('show'); jumpToastEl.classList.remove('has-action'); }
+}
+function showToast(msg, opts) {
+  opts = opts || {};
+  if (!msg) { hideToast(); return; }
+  const el = ensureToastEl();
+  const isError = opts.error != null ? !!opts.error : /^(❌|⚠)|失败|出错|无法|不能|没有权限/.test(msg);
+  el.textContent = '';
+  const span = document.createElement('span');
+  span.className = 'mp-toast-msg';
+  span.textContent = msg;
+  el.appendChild(span);
+  el.classList.toggle('error', isError);
+  el.classList.toggle('has-action', !!opts.actionText);
+  if (opts.actionText && typeof opts.onAction === 'function') {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'mp-toast-action';
+    btn.textContent = opts.actionText;
+    btn.addEventListener('click', () => { hideToast(); try { opts.onAction(); } catch (err) { console.warn('[MarkMate:toast]', err); } });
+    el.appendChild(btn);
+  }
+  el.classList.remove('show'); void el.offsetWidth; el.classList.add('show');
+  clearTimeout(jumpToastTimer);
+  const dur = opts.duration || (isError ? 4500 : 2500);
+  jumpToastTimer = setTimeout(() => { jumpToastEl && jumpToastEl.classList.remove('show'); jumpToastEl && jumpToastEl.classList.remove('has-action'); }, dur);
+}
+function showQuickToast(msg, opts) { showToast(msg, opts); }
 function flashHeading(el) {
   if (!el) return;
   el.classList.remove('mp-heading-flash'); void el.offsetWidth; el.classList.add('mp-heading-flash');
@@ -1181,7 +1470,18 @@ function switchSidebarTab(tab) {
   if (tab === 'outline') renderOutlineTree();
   if (tab === 'files') refreshFileList();
 }
-document.querySelectorAll('.outline-tab').forEach(btn => { btn.addEventListener('click', () => switchSidebarTab(btn.dataset.tab)); });
+// 打开 JSON / YAML 等数据文件时，侧栏自动切到「文件」页签（这类文件没有大纲）；回到文档时再切回去
+let sidebarTabBeforeCode = null;
+function syncSidebarForTab(tab) {
+  if (tab && tab.codeMode) {
+    if (sidebarTab === 'outline') { sidebarTabBeforeCode = 'outline'; switchSidebarTab('files'); }
+  } else if (sidebarTabBeforeCode) {
+    const back = sidebarTabBeforeCode;
+    sidebarTabBeforeCode = null;
+    switchSidebarTab(back);
+  }
+}
+document.querySelectorAll('.outline-tab').forEach(btn => { btn.addEventListener('click', () => { sidebarTabBeforeCode = null; switchSidebarTab(btn.dataset.tab); }); });
 
 // ========= 文件管理 =========
 const FILES_COLLAPSE_KEY = 'markmate-files-collapsed-sections';
@@ -1194,6 +1494,34 @@ function debouncedRefreshFileList() {
   if (sidebarTab !== 'files') return;
   if (_fileListTimer) clearTimeout(_fileListTimer);
   _fileListTimer = setTimeout(() => { _fileListTimer = null; refreshFileList(); }, 150);
+}
+
+// 用户在侧栏「打开文件夹…」里选的文件夹：优先于「当前文件所在目录」，直到打开了这个文件夹之外的文件
+let userFolderPath = null;
+function isPathInside(child, parent) {
+  const norm = (x) => String(x).replace(/\\/g, '/').replace(/\/+$/, '');
+  const c = norm(child), p = norm(parent);
+  return c === p || c.startsWith(p + '/');
+}
+function applyPickedFolder(dirPath) {
+  userFolderPath = dirPath;
+  _dirCache = { dir: null, entries: null, time: 0 };
+  const c = getCollapsedSections();
+  if (c.has('folder')) { c.delete('folder'); saveCollapsedSections(c); }
+  if (!outlineVisible) toggleOutline();
+  sidebarTabBeforeCode = null;
+  switchSidebarTab('files');
+}
+async function pickFolderDialog() {
+  if (!window.markmate.pickFolder) { showToast('当前版本还不能在这里选文件夹，请先打开其中一个文件'); return; }
+  try {
+    const r = await window.markmate.pickFolder();
+    if (r && r.ok && r.dirPath) applyPickedFolder(r.dirPath);
+  } catch (err) { console.warn('[MarkMate:folder]', err); showToast('没能打开文件夹，请再试一次'); }
+}
+// 菜单「文件 › 打开文件夹…」选好后，主进程通知过来
+if (window.markmate.onFolderPicked) {
+  window.markmate.onFolderPicked((payload) => { if (payload && payload.dirPath) applyPickedFolder(payload.dirPath); });
 }
 
 // 目录缓存（同一目录不重复 IPC）
@@ -1211,8 +1539,8 @@ function getCollapsedSections() {
   try {
     if (!localStorage.getItem(FILES_COLLAPSE_INIT_KEY)) {
       localStorage.setItem(FILES_COLLAPSE_INIT_KEY, '1');
-      localStorage.setItem(FILES_COLLAPSE_KEY, JSON.stringify(['folder']));
-      return new Set(['folder']);
+      localStorage.setItem(FILES_COLLAPSE_KEY, JSON.stringify([]));
+      return new Set();
     }
     return new Set(JSON.parse(localStorage.getItem(FILES_COLLAPSE_KEY) || '[]'));
   } catch (err) { console.warn('[MarkMate:outline]', err); return new Set(); }
@@ -1305,14 +1633,20 @@ async function refreshFileList() {
   if (recentCountEl) recentCountEl.textContent = recent.length ? recent.length : '';
   const folderEl = document.getElementById('folder-list');
   const folderCountEl = document.getElementById('folder-count');
-  if (!currentFilePath) {
-    folderEl.innerHTML = '<div class="file-item" style="opacity:0.5;font-size:11px">打开文件后显示</div>';
+  const dir = userFolderPath || (currentFilePath ? dirName(currentFilePath) : null);
+  const pickRow = window.markmate.pickFolder
+    ? '<div class="file-item folder-pick" data-action="pick-folder" title="选择一个文件夹，把里面的文件列在这里">📂 打开其它文件夹…</div>' : '';
+  if (!dir) {
+    folderEl.innerHTML = '<div class="folder-empty"><div class="folder-empty-text">还没选择文件夹</div>'
+      + (window.markmate.pickFolder
+        ? '<button type="button" class="folder-empty-btn" data-action="pick-folder">打开文件夹…</button>'
+        : '<div class="folder-empty-sub">打开一个文件后，这里会列出它所在文件夹里的文件</div>')
+      + '</div>';
     if (folderCountEl) folderCountEl.textContent = '';
   } else if (isSectionCollapsed('folder')) {
-    folderEl.innerHTML = '<div class="file-item" style="opacity:0.5;font-size:11px">展开后加载同目录文件…</div>';
+    folderEl.innerHTML = '<div class="file-item file-empty">展开后加载这个文件夹里的文件…</div>';
     if (folderCountEl) folderCountEl.textContent = '';
   } else {
-    const dir = dirName(currentFilePath);
     try {
       // 优先用缓存，避免每次切 tab 都 IPC 读目录
       let entries = getCachedDirectory(dir);
@@ -1323,12 +1657,14 @@ async function refreshFileList() {
       const allEntries = entries.filter(matchQuery);
       if (folderCountEl) folderCountEl.textContent = allEntries.length ? allEntries.length : '';
       if (!allEntries.length) {
-        folderEl.innerHTML = `<div class="file-item" style="opacity:0.5;font-size:11px">${filesSearchQuery ? '没有匹配的文件' : '此目录下没有文件'}</div>`;
+        folderEl.innerHTML = `<div class="file-item file-empty">${filesSearchQuery ? '没有匹配的文件' : '这个文件夹里没有可打开的文件'}</div>`;
       } else {
         renderFileSection('folder-list', allEntries.map(f => ({ ...f, isFav: isFavorited(f.path) })), false);
       }
+      folderEl.insertAdjacentHTML('afterbegin', `<div class="folder-path" title="${escapeAttr(dir)}">${escapeHtml(baseName(dir) || dir)}</div>`);
+      folderEl.insertAdjacentHTML('beforeend', pickRow);
     } catch (err) {
-      folderEl.innerHTML = '<div class="file-item" style="opacity:0.5">无法读取目录</div>';
+      folderEl.innerHTML = '<div class="file-item file-empty">无法读取这个文件夹</div>' + pickRow;
       if (folderCountEl) folderCountEl.textContent = '';
     }
   }
@@ -1349,7 +1685,7 @@ function fileIconFor(file) {
 function renderFileSection(containerId, files, isFavSection) {
   const container = document.getElementById(containerId);
   if (!files.length) {
-    container.innerHTML = `<div class="file-item" style="opacity:0.4;font-size:11px">${isFavSection ? '暂无收藏（点击文件右侧 ☆ 收藏）' : '暂无文件'}</div>`;
+    container.innerHTML = `<div class="file-item file-empty">${isFavSection ? '还没有收藏，点文件右边的 ☆ 就能收藏' : '还没有打开过文件'}</div>`;
     return;
   }
   container.innerHTML = files.map(f => {
@@ -1380,6 +1716,7 @@ function escapeHtml(s) {
 
 // 文件列表事件委托（不再逐元素绑监听器，大幅减少 DOM 操作）
 document.getElementById('files-content').addEventListener('click', (e) => {
+  if (e.target.closest('[data-action="pick-folder"]')) { e.stopPropagation(); pickFolderDialog(); return; }
   const favStar = e.target.closest('[data-action="fav"]');
   if (favStar) {
     e.stopPropagation();
@@ -1389,7 +1726,7 @@ document.getElementById('files-content').addEventListener('click', (e) => {
     const name = fileItem.querySelector('.fi-name')?.textContent || baseName(fp);
     if (!fp) return;
     const nowFav = toggleFavorite(fp, name);
-    showQuickToast(nowFav ? '★ 已加入收藏' : '已取消收藏');
+    showQuickToast(nowFav ? '已加入左侧收藏夹' : '已取消收藏');
     refreshFileList();
     return;
   }
@@ -1462,7 +1799,7 @@ function updateFavoriteBtn() {
   if (!btn) return;
   const fav = currentFilePath && isFavorited(currentFilePath);
   btn.classList.toggle('favorited', !!fav);
-  btn.title = !currentFilePath ? '请先打开一个文件' : (fav ? `取消收藏（${modKey()}D）` : `收藏当前文件（${modKey()}D）`);
+  btn.title = !currentFilePath ? '文档保存成文件后才能收藏' : (fav ? `取消收藏（${modKey()}D）` : `收藏当前文件（${modKey()}D）`);
 }
 
 switchSidebarTab('outline');
@@ -1522,6 +1859,7 @@ function markDirty(dirty) {
     tab.dirty = dirty;
     if (prevDirty !== dirty) renderTabBar();
   }
+  refreshSaveStatus();
 }
 
 const AUTO_SAVE_DEBOUNCE = 1500;
@@ -1540,8 +1878,14 @@ function scheduleAutoSave() {
   }, AUTO_SAVE_DEBOUNCE);
 }
 function getEditorContent() {
+  if (editorSuspended && !currentCodeMode) {
+    const tab = getActiveTab();
+    if (tab && typeof tab.content === 'string') return tab.content;
+  }
   if (currentCodeMode) return codeEditor ? codeEditor.value : '';
-  if (vditor && vditorReady) return vditor.getValue() || '';
+  if (vditor && vditorReady) {
+    return Feel.withGapsRemoved(document.querySelector('.vditor-wysiwyg'), () => vditor.getValue() || '');
+  }
   return '';
 }
 
@@ -1608,7 +1952,7 @@ function commitRawPageToCache() {
 
   if (pageLines.length !== expected) {
     // 行数变了就无法一一对应回原下标，强行写会错位覆盖掉别的条目
-    showQuickToast(`原始视图行数由 ${expected} 变为 ${pageLines.length}，无法安全回写；请用「导出」另存`);
+    showQuickToast(`「编辑文本」里的行数由 ${expected} 变成了 ${pageLines.length}，没法放回原来的位置；请恢复行数，或用「另存筛选结果」另存`);
     return false;
   }
   for (let i = 0; i < expected; i++) {
@@ -1633,15 +1977,16 @@ function buildJsonlContentFromEdits() {
 
 async function doAutoSave() {
   autoSaveTimer = null;
+  if (editorSuspended && !currentCodeMode) return;
   if (!currentCodeMode && (!vditor || !vditorReady)) return;
   // 分页视图下 codeEditor 只含当前页，自动保存会用当前页覆盖整个文件 → 禁止
   if (isPagedPartialView()) {
-    setAutoSaveStatus('多页文件未自动保存（仅显示当前页）');
+    setAutoSaveStatus('多页文件不会自动保存（现在只显示了当前页）· 按 ' + modKey() + 'S 保存', 'warn');
     return;
   }
   // 超大 JSON 走的是「不把全文塞进 textarea」的分支，codeEditor 是空的 → 绝不能自动保存
   if (jsonRawTooBig) {
-    setAutoSaveStatus('大文件未自动保存（仅供查看）');
+    setAutoSaveStatus('文件太大，仅供查看，不会自动保存', 'warn');
     return;
   }
   // 结构化视图（tree/chat）下 codeEditor 的内容不代表整个文件
@@ -1652,7 +1997,8 @@ async function doAutoSave() {
   const content = getContentForSave();
   // 最后一道保险：用空内容覆盖一个已有文件，在这个产品里永远不是合法操作
   if (!content && currentFilePath) {
-    setAutoSaveStatus('已跳过一次异常的空内容保存');
+    // 内部保险：不打扰用户，只留日志
+    console.warn('[MarkMate:autosave] 已跳过一次异常的空内容保存');
     return;
   }
   if (content === lastSavedContent) return;
@@ -1665,28 +2011,93 @@ async function doAutoSave() {
       // 但这里显式回写可以保证「磁盘内容 == tab.content」这个不变量始终成立
       const t = getActiveTab();
       if (t) { t.content = content; t.dirty = false; }
-      setAutoSaveStatus('已自动保存 · ' + nowHM());
+      markSaved();
     } else if (res && res.conflict) {
-      setAutoSaveStatus('文件已在外部修改，未自动覆盖');
+      setAutoSaveStatus('这个文件被其它程序改过，已暂停自动保存 · 点这里处理', 'conflict');
     } else if (res && res.draft) {
-      setAutoSaveStatus('草稿已暂存 · ' + nowHM());
+      // 没有文件路径：内容只暂存在草稿里，提醒用户存成文件
+      refreshSaveStatus();
     } else if (res && res.error) {
-      setAutoSaveStatus('自动保存失败');
+      setAutoSaveStatus('自动保存失败（可能没有写入权限）· 可按 ' + modShiftKey('S') + ' 另存为', 'error');
     }
   } catch (err) {
-    setAutoSaveStatus('自动保存失败');
+    setAutoSaveStatus('自动保存失败（可能没有写入权限）· 可按 ' + modShiftKey('S') + ' 另存为', 'error');
   }
 }
 function nowHM() { const d = new Date(); return String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0') + ':' + String(d.getSeconds()).padStart(2,'0'); }
-function setAutoSaveStatus(text) { const el = document.getElementById('status-autosave'); if (el) el.textContent = text; }
+function fmtHM(ts) { const d = new Date(ts); return String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0'); }
 
-function updateStats() {
-  if (currentCodeMode) { updateStatsForCode(); return; }
-  if (!vditor) return;
-  const text = getEditorContent();
+// ── 保存状态（状态栏常驻）──
+// 三种常见状态：✓ 已保存 22:10 / ● 有未保存的修改 / 还没存成文件 · 按 ⌘S 选择保存位置。
+// setAutoSaveStatus(text, kind) 用来临时覆盖（出错、冲突等），下一次状态刷新时恢复。
+let saveStatusKind = '';
+function setAutoSaveStatus(text, kind) {
+  const el = document.getElementById('status-autosave');
+  if (!el) return;
+  saveStatusKind = kind || 'info';
+  el.textContent = text || '';
+  el.className = 'save-' + saveStatusKind;
+  updateSaveStatusAffordance(el);
+}
+function updateSaveStatusAffordance(el) {
+  el = el || document.getElementById('status-autosave');
+  if (!el) return;
+  const clickable = saveStatusKind === 'conflict' || ((saveStatusKind === 'ok') && !!currentFilePath);
+  el.classList.toggle('clickable', clickable);
+  if (saveStatusKind === 'conflict') el.title = '点击选择：用我的版本覆盖，或先取消再另存为';
+  else if (saveStatusKind === 'ok' && currentFilePath) el.title = '点击查看历史版本，可找回之前的内容';
+  else el.removeAttribute('title');
+}
+function refreshSaveStatus() {
+  const tab = getActiveTab();
+  const dirty = isDirty || !!(chatEdits && chatEdits.size > 0);
+  let text = '', kind = '';
+  if (!currentFilePath) {
+    if (dirty) { text = '还没存成文件 · 按 ' + modKey() + 'S 选择保存位置'; kind = 'warn'; }
+  } else if (dirty) {
+    text = '● 有未保存的修改'; kind = 'dirty';
+  } else {
+    text = tab && tab.savedAt ? '✓ 已保存 ' + fmtHM(tab.savedAt) : '✓ 已保存'; kind = 'ok';
+  }
+  const el = document.getElementById('status-autosave');
+  if (!el) return;
+  if (el.textContent === text && saveStatusKind === (kind || 'none')) return;
+  saveStatusKind = kind || 'none';
+  el.textContent = text;
+  el.className = 'save-' + saveStatusKind;
+  updateSaveStatusAffordance(el);
+}
+// 一次保存成功后调用：记下时间并刷新状态
+function markSaved() {
+  const t = getActiveTab();
+  if (t) t.savedAt = Date.now();
+  saveStatusKind = '';
+  refreshSaveStatus();
+}
+
+// 字数：中文按字、英文按词（Markdown 与代码文件统一显示成「N 字」）
+function countWordsInText(text) {
   const cn = (text.match(/[\u4e00-\u9fa5]/g) || []).length;
   const en = (text.match(/[a-zA-Z]+/g) || []).length;
-  statusWords.textContent = `${cn + en} 字`;
+  return cn + en;
+}
+// 「行 列」只在能直接敲字的纯文本视图里有意义；Markdown 所见即所得、JSON 树形 / 对话视图下隐藏
+function updateCursorVisibility() {
+  if (!statusCursor) return false;
+  const lang = currentCodeMode && currentCodeMode.lang;
+  const structured = lang === 'json' || lang === 'jsonl';
+  const show = !!currentCodeMode && (!structured || currentJsonView === 'raw');
+  statusCursor.style.display = show ? '' : 'none';
+  return show;
+}
+function updateStats() {
+  if (currentCodeMode) { updateStatsForCode(); return; }
+  // 编辑器还没就绪（刚切 Tab / 刚重建）时，用当前 Tab 的内容算，避免沿用上一个文件的数字
+  let text;
+  if (vditor && vditorReady && !editorSuspended) text = getEditorContent();
+  else { const tab = getActiveTab(); text = tab && typeof tab.content === 'string' ? tab.content : (pendingValue || ''); }
+  statusWords.textContent = `${countWordsInText(text)} 字`;
+  updateCursorVisibility();
 }
 
 // 字数统计无需实时，按键时 debounce，避免每个字符跑两次全文正则
@@ -1895,13 +2306,25 @@ function applyThemeMode(persist = true) {
   if (vditor && vditorReady) { vditor.setTheme(darkMode ? 'dark' : 'classic', darkMode ? 'dark' : 'light', darkMode ? 'native' : 'github'); }
   window.markmate.setNativeTheme(themeMode);
   if (persist) localStorage.setItem('markmate-theme', themeMode);
+  notifyThemeState();
 }
-function setTheme(mode) { if (!['light', 'dark', 'system'].includes(mode)) return; themeMode = mode; applyThemeMode(); }
+// 把「明暗模式 / 排版风格」同步给主进程，让菜单里的勾选和界面一致
+function notifyThemeState() {
+  if (window.markmate.sendThemeState) { try { window.markmate.sendThemeState({ mode: themeMode, style: styleTheme }); } catch (err) { console.warn('[MarkMate:theme]', err); } }
+}
+const THEME_MODE_NAMES = { light: '浅色', dark: '深色', system: '跟随系统' };
+function setTheme(mode) {
+  if (!['light', 'dark', 'system'].includes(mode)) return;
+  themeMode = mode;
+  applyThemeMode();
+  showToast('当前：' + THEME_MODE_NAMES[mode], { error: false });
+}
 function toggleTheme() {
   const order = ['light', 'dark', 'system'];
   const next = order[(order.indexOf(themeMode) + 1) % order.length];
-  setTheme(next);
+  // 先把排版风格复位再切明暗，避免风格自带的深浅色把这次切换盖掉
   if (styleTheme !== 'default') { styleTheme = 'default'; document.body.removeAttribute('data-style-theme'); localStorage.setItem('markmate-style-theme', 'default'); }
+  setTheme(next);
 }
 systemDark.addEventListener('change', () => { if (themeMode === 'system') applyThemeMode(false); });
 window.markmate.onNativeThemeUpdated((shouldDark) => {
@@ -1927,11 +2350,16 @@ function toggleSource() {
 }
 
 // ========= 专注模式 =========
+function notifyModeState() {
+  if (window.markmate.sendModeState) { try { window.markmate.sendModeState({ focus: focusMode, typewriter: typewriterMode }); } catch (err) { console.warn('[MarkMate:mode]', err); } }
+}
 function toggleFocusMode() {
   focusMode = !focusMode;
   document.body.classList.toggle('focus-mode', focusMode);
   if (focusMode) updateFocusActive();
   else document.querySelectorAll('.focus-active').forEach(el => el.classList.remove('focus-active'));
+  showToast(focusMode ? `已进入专注模式（只突出当前段落），再按 ${modShiftKey('F')} 退出` : '已退出专注模式', { error: false });
+  notifyModeState();
 }
 function updateFocusActive() {
   if (!focusMode) return;
@@ -1950,7 +2378,12 @@ function updateFocusActive() {
 
 // ========= 打字机模式 =========
 let twTimer = null;
-function toggleTypewriterMode() { typewriterMode = !typewriterMode; if (typewriterMode) typewriterScroll(); }
+function toggleTypewriterMode() {
+  typewriterMode = !typewriterMode;
+  if (typewriterMode) typewriterScroll();
+  showToast(typewriterMode ? `已开启打字机模式（正在写的那一行始终保持在中间），再按 ${modShiftKey('T')} 关闭` : '已关闭打字机模式', { error: false });
+  notifyModeState();
+}
 function typewriterScroll() {
   if (!typewriterMode || !vditorReady) return;
   const scroller = document.querySelector('.vditor-ir pre.vditor-reset, .vditor-wysiwyg pre.vditor-reset');
@@ -1979,9 +2412,9 @@ document.addEventListener('selectionchange', () => {
 const STYLE_THEMES = {
   default: { name: '默认' },
   github:  { name: 'GitHub', base: 'light' },
-  night:   { name: 'Night', base: 'dark' },
-  sepia:   { name: 'Sepia', base: 'light' },
-  slate:   { name: 'Slate', base: 'dark' },
+  night:   { name: '夜间', base: 'dark' },
+  sepia:   { name: '护眼米黄', base: 'light' },
+  slate:   { name: '石板', base: 'dark' },
 };
 function setStyleTheme(name) {
   if (!STYLE_THEMES[name]) return;
@@ -1990,6 +2423,8 @@ function setStyleTheme(name) {
   const preset = STYLE_THEMES[name];
   if (preset.base && themeMode !== preset.base) { themeMode = preset.base; darkMode = preset.base === 'dark'; applyThemeMode(true); }
   localStorage.setItem('markmate-style-theme', name);
+  showToast('排版风格：' + preset.name, { error: false });
+  notifyThemeState();
 }
 function nextStyleTheme() { const keys = Object.keys(STYLE_THEMES); const idx = keys.indexOf(styleTheme); setStyleTheme(keys[(idx + 1) % keys.length]); }
 
@@ -1997,6 +2432,7 @@ function nextStyleTheme() { const keys = Object.keys(STYLE_THEMES); const idx = 
 
 // 文件打开：创建新 tab（而非替换当前内容）
 window.markmate.onFileOpened(({ path, content, codeMode, recoverNote }) => {
+  if (bootFallbackTimer) { clearTimeout(bootFallbackTimer); bootFallbackTimer = null; }
   // 切换到新目录时需要失效缓存
   if (currentFilePath) {
     const oldDir = dirName(currentFilePath);
@@ -2011,14 +2447,19 @@ window.markmate.onFileOpened(({ path, content, codeMode, recoverNote }) => {
     openMode = { lang: 'text' };
     note = (note ? note + '。' : '') + '文件较大，已用纯文本打开';
   }
+  if (userFolderPath && !isPathInside(path, userFolderPath)) userFolderPath = null;
   createTab(path, content, openMode);
+  if (openMode) {
+    const overlay = document.getElementById('loading-overlay');
+    if (overlay) overlay.classList.remove('show');
+  }
   // switchToTab 内已触发 debouncedRefreshFileList + scheduleOutlineRefresh
   addRecentFile(path);
   updateFavoriteBtn();
   // 强制立即刷新一次文件列表（打开新文件需要立刻反映在列表中）
   refreshFileList();
   // 编码降级恢复提示（主进程 readTextSmart 的 lossy 分支），状态栏展示不打断编辑
-  if (note) setAutoSaveStatus(note.indexOf('文件较大') === 0 ? note : '⚠ ' + note);
+  if (note) showToast(note.indexOf('文件较大') === 0 ? note : '⚠ ' + note, { duration: 6000, error: false });
 });
 
 window.markmate.onFileNew(() => {
@@ -2029,7 +2470,7 @@ window.markmate.onFileNew(() => {
 window.markmate.onToggleAutocorrect(() => {
   const v = AutoCorrect.toggle();
   window.markmate.sendAutocorrectState(v);
-  setAutoSaveStatus(v ? '已开启全角符号自动纠正' : '已关闭全角符号自动纠正');
+  showToast(v ? '已开启：输入中文标点时自动换成 Markdown 符号' : '已关闭：中文标点不再自动替换');
 });
 // 启动时把 localStorage 里的状态同步给主进程菜单（菜单默认 unchecked）
 window.markmate.sendAutocorrectState(AutoCorrect.isEnabled());
@@ -2045,10 +2486,14 @@ function applyCodeMode(mode) {
   else document.body.removeAttribute('data-code-lang');
   const tag = document.getElementById('status-codelang');
   if (tag) { tag.textContent = isCode ? mode.lang.toUpperCase() : ''; tag.style.display = isCode ? '' : 'none'; }
+  // 「整理缩进」只对 JSON / YAML / XML 等数据文件有用：Markdown 下直接隐藏，不再置灰
   const fmtBtn = document.getElementById('format-code-btn');
-  if (fmtBtn) { fmtBtn.disabled = !isCode; fmtBtn.title = isCode ? `格式化代码（${formatShortcut()}）` : '格式化（仅 JSON/XML/YAML 等代码文件可用）'; }
+  if (fmtBtn) { fmtBtn.style.display = isCode ? '' : 'none'; fmtBtn.disabled = false; fmtBtn.title = `把内容排整齐，不改数据（快捷键 ${formatShortcut()}）`; }
+  // 「导出」「显示/隐藏 Markdown 原文」只属于 Markdown 文档
+  const exportWrap = document.getElementById('export-wrap');
+  if (exportWrap) exportWrap.style.display = isCode ? 'none' : '';
   const srcBtn = document.getElementById('source-toggle');
-  if (srcBtn) { srcBtn.disabled = isCode; srcBtn.title = isCode ? '切换源码面板（仅 Markdown 文件可用）' : `切换源码面板（${modKey()}E）`; }
+  if (srcBtn) { srcBtn.style.display = isCode ? 'none' : ''; srcBtn.title = `显示/隐藏 Markdown 原文（${modKey()}E）`; }
 
   // JSON/JSONL: 优先显示结构化查看器
   const jsonViewer = document.getElementById('json-viewer-wrap');
@@ -2068,6 +2513,8 @@ function applyCodeMode(mode) {
     jsonlStatsCache = null;
     jsonParsedObj = null;
     jsonRawTooBig = false;
+    jsonNodeTotal = null;
+    jsonParseFailed = false;
     clearJsonError();
   }
 
@@ -2085,6 +2532,8 @@ function applyCodeMode(mode) {
     vditorNeedsRebuild = false;
   }
   try { renderOutlineTree(); } catch (err) { console.warn('[MarkMate:renderer]', err); }
+  updateCursorVisibility();
+  updateSaveStatusAffordance();
 }
 
 // ── JSON Viewer 初始化 ──
@@ -2104,6 +2553,8 @@ async function initJsonView(rawContent, viewMode) {
   // 重置上次文件的缓存
   jsonParsedObj = null;
   jsonRawTooBig = false;
+  jsonNodeTotal = null;
+  jsonParseFailed = false;
   jsonlFilterLines = null;
   jsonlFilter = null;
   jsonlFilterIdx = null;
@@ -2152,12 +2603,15 @@ async function initJsonView(rawContent, viewMode) {
     // 切换到目标视图（switchJsonViewContent 会自动处理 stats 显示）
     switchJsonViewContent(currentJsonView);
     updateJsonlPager();
+    updateStatsForCode();
   } else {
     // 普通 JSON。大文件（>2MB）的 raw 视图全文塞 textarea 会冻 UI，
     // 仅在文件不太大时缓存原文供 raw 视图；超大文件 raw 视图按需提示。
     const RAW_CACHE_LIMIT = 2 * 1024 * 1024;
     jsonRawTooBig = (rawContent || '').length > RAW_CACHE_LIMIT;
     codeEditor.value = jsonRawTooBig ? '' : (rawContent || '');
+    updateStatsForCode();   // 立刻按这个文件刷新字数，不再沿用上一个文件的数字
+    updateJsonViewButtons(currentJsonView);
     // 普通 JSON 无分页/筛选/导出概念
     const exportBtn = document.getElementById('jsonl-export-btn');
     if (exportBtn) exportBtn.style.display = 'none';
@@ -2179,8 +2633,9 @@ async function initJsonView(rawContent, viewMode) {
       jsonParsedObj = res.data;  // 缓存供树视图重渲染（不依赖 codeEditor 全文）
       const treeContainer = document.getElementById('json-tree-container');
       JSONTree.render(treeContainer, res.data);
-      const nodeCount = JSONTree.countVisibleNodes(treeContainer);
-      updateJsonNodeCount(nodeCount);
+      jsonNodeTotal = countJsonItems(res.data);
+      jsonParseFailed = false;
+      updateJsonNodeCount();
       hideJsonStats();
       document.getElementById('json-viewer-wrap').style.display = '';
       switchJsonViewContent('tree');
@@ -2188,8 +2643,11 @@ async function initJsonView(rawContent, viewMode) {
       updateJsonViewButtons('tree');
     } else {
       // JSON 解析失败：显示错误行号/原因，并回退到 raw 视图（小文件才塞全文）
+      jsonParseFailed = true;
+      jsonNodeTotal = null;
       showJsonError(res, rawContent);
       switchToRawView(jsonRawTooBig ? '' : rawContent);
+      updateJsonNodeCount();
     }
   }
 }
@@ -2306,8 +2764,11 @@ function switchJsonViewContent(view) {
     }
   }
   updateJsonNodeCount();
+  syncJsonToolbar();
+  updateStatsForCode();
   // 非对话视图时隐藏保存条
   if (view !== 'chat') updateChatSaveBar();
+  requestAnimationFrame(layoutRawEditorTop);
 }
 
 // ── 树形视图字符串预览阈值：随内容区可用宽度自适应（不写死）──
@@ -2398,35 +2859,43 @@ function renderJsonTreeForCurrentData() {
 function clearJsonError() {
   const el = document.getElementById('json-error-bar');
   if (el) { el.style.display = 'none'; el.textContent = ''; }
+  layoutRawEditorTop();
 }
 function showJsonError(res, rawContent) {
   const el = document.getElementById('json-error-bar');
   if (!el) return;
-  const hasPos = res && res.line > 0;
-  // 清理 V8 原始信息里冗长的位置/片段描述，保留核心原因
-  let reason = (res && res.error) || '未知错误';
-  reason = reason
-    .replace(/\s*in JSON at position.*$/, '')
-    .replace(/^JSON\.parse:\s*/, '')
-    .replace(/,?\s*"[\s\S]*?"\s+is not valid JSON\s*$/, '')   // 去掉 ..."<片段>" is not valid JSON
-    .replace(/\s*\(line \d+ column \d+\)\s*$/, '')
-    .trim();
-  if (!reason) reason = '语法错误';
-  const loc = hasPos ? `第 ${res.line} 行，第 ${res.col} 列` : '位置未知';
+  const raw = typeof rawContent === 'string' ? rawContent : '';
+  // 把 V8 的英文报错翻译成大白话（纯函数在 feel.js，已有单元测试）
+  const info = Feel.explainJsonError(raw, res && res.error);
+  let pos = info.pos;
+  let line = info.line;
+  if (pos < 0 && res && res.pos >= 0) { pos = res.pos; line = res.line; }
   el.innerHTML = '';
-  const msg = document.createElement('span');
+  const msg = document.createElement('div');
   msg.className = 'json-error-msg';
-  msg.textContent = `⚠️ JSON 解析失败（${loc}）：${reason}`;
+  const main = document.createElement('div');
+  main.className = 'json-error-main';
+  main.textContent = '⚠️ ' + (line > 0 && info.summary.indexOf('第 ') !== 0 ? `第 ${line} 行附近格式不对：${info.reason}` : info.summary);
+  msg.appendChild(main);
+  const sub = document.createElement('div');
+  sub.className = 'json-error-sub';
+  sub.textContent = info.known ? '改好后会自动保存。' : info.hint;
+  msg.appendChild(sub);
+  msg.title = (res && res.error) || '';
   el.appendChild(msg);
-  if (hasPos && !jsonRawTooBig) {
-    const btn = document.createElement('button');
-    btn.className = 'json-error-jump';
-    btn.textContent = '定位';
-    btn.title = '跳转到出错位置';
-    btn.addEventListener('click', () => jumpCodeEditorTo(res.pos));
-    el.appendChild(btn);
-  }
+  // 始终提供「定位」：位置未知就跳到第一行
+  const btn = document.createElement('button');
+  btn.className = 'json-error-jump';
+  btn.textContent = '定位';
+  btn.title = line > 0 ? `跳到第 ${line} 行出错的地方` : '位置不确定，先跳到第一行';
+  btn.addEventListener('click', () => {
+    if (jsonRawTooBig) { showToast(line > 0 ? `文件太大，编辑区没有加载全文。请用其它软件打开，检查第 ${line} 行附近` : '文件太大，编辑区没有加载全文，请用其它软件打开检查'); return; }
+    jumpCodeEditorTo(pos >= 0 ? pos : 0);
+  });
+  el.appendChild(btn);
   el.style.display = '';
+  layoutRawEditorTop();
+  requestAnimationFrame(layoutRawEditorTop);
 }
 // 将 code-editor 光标移到字符偏移 pos 并滚动到可见（instant，避免 smooth 在小距离看不出）
 function jumpCodeEditorTo(pos) {
@@ -2440,6 +2909,7 @@ function jumpCodeEditorTo(pos) {
   const lh = parseFloat(getComputedStyle(codeEditor).lineHeight) || 20;
   codeEditor.scrollTop = Math.max(0, line * lh - codeEditor.clientHeight / 2);
   highlightCode();
+  updateStatsForCode();
 }
 
 // ── 切换到 Raw 视图 ──
@@ -2466,10 +2936,15 @@ function switchJsonView(view) {
       updateJsonlPager();
     } else if (currentCodeMode && currentCodeMode.lang === 'json' && jsonRawTooBig) {
       // 超大普通 JSON：raw 视图不塞全文，给提示
-      codeEditor.value = '// 文件过大（>2MB），原始视图已禁用以避免卡顿。\n// 请使用「树形」视图浏览，或用其它编辑器查看原始文本。';
+      codeEditor.value = '// 文件太大（超过 2MB），为避免卡顿，这里不显示全文。\n// 请用「树形」视图浏览，或用其它软件打开修改。';
     }
     switchToRawView(codeEditor.value || '');
   } else {
+    // 从「编辑文本」切回树形时，树要按刚改过的文字重建；文字还有格式错误就先别切
+    if (currentJsonView === 'raw' && currentCodeMode && currentCodeMode.lang === 'json' && !jsonRawTooBig) {
+      try { jsonParsedObj = JSON.parse(codeEditor.value || 'null'); jsonNodeTotal = countJsonItems(jsonParsedObj); jsonParseFailed = false; clearJsonError(); }
+      catch (err) { showToast('内容还有格式错误，请先改好再切换到树形（红色提示条里有位置）'); return; }
+    }
     // 从 raw 切回 tree/chat 时，先确保 raw-mode 和 data-code-lang 正确
     if (currentJsonView === 'raw') {
       document.getElementById('json-viewer-wrap')?.classList.remove('raw-mode');
@@ -2487,30 +2962,115 @@ function updateJsonViewButtons(activeView) {
   document.querySelectorAll('.json-view-btn').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.view === activeView);
   });
-  // 格式化按钮
-  const fmtBtn = document.getElementById('format-code-btn');
-  if (fmtBtn) {
-    const isJsonLike = currentCodeMode && (currentCodeMode.lang === 'json' || currentCodeMode.lang === 'jsonl');
-    fmtBtn.disabled = !isJsonLike;
-    fmtBtn.title = isJsonLike ? `格式化（${formatShortcut()}）` : '格式化（仅 JSON/XML/YAML 等代码文件可用）';
-  }
+  syncJsonToolbar();
+  updateCursorVisibility();
 }
 
-function updateJsonNodeCount(count) {
+// 重新检查当前（普通 JSON）文本是否合法：刷新「共 N 项」/「无法解析」和红色报错条。
+// 编辑文本视图里改字时也会（防抖后）调用，改对了报错条会自己消失。
+let jsonDiagTimer = null;
+async function refreshJsonDiagnostics(content) {
+  const reqTab = activeTabId;
+  jsonNodeTotal = null; jsonParseFailed = false;
+  clearJsonError();
+  updateJsonNodeCount();
+  if (content == null || !String(content).trim()) return;
+  const res = await parseJsonMaybeAsync(content);
+  if (reqTab !== activeTabId || !(currentCodeMode && currentCodeMode.lang === 'json')) return;
+  if (res && res.ok) {
+    jsonNodeTotal = countJsonItems(res.data);
+    jsonParseFailed = false;
+    if (!jsonRawTooBig) jsonParsedObj = res.data;
+    clearJsonError();
+  } else {
+    jsonParseFailed = true;
+    showJsonError(res, String(content));
+  }
+  updateJsonNodeCount();
+  syncJsonToolbar();
+}
+function scheduleJsonDiagnostics() {
+  if (!(currentCodeMode && currentCodeMode.lang === 'json') || currentJsonView !== 'raw' || jsonRawTooBig) return;
+  if (jsonDiagTimer) clearTimeout(jsonDiagTimer);
+  jsonDiagTimer = setTimeout(() => {
+    jsonDiagTimer = null;
+    if (!(currentCodeMode && currentCodeMode.lang === 'json') || currentJsonView !== 'raw') return;
+    if (codeEditor.value.length >= ASYNC_PARSE_THRESHOLD) return;
+    refreshJsonDiagnostics(codeEditor.value);
+  }, 700);
+}
+
+// 普通 JSON 的总项数（每个键值 / 数组元素算一项），不随树的展开折叠变化
+let jsonNodeTotal = null;
+let jsonParseFailed = false;
+function countJsonItems(data) {
+  let n = 0;
+  const stack = [data];
+  while (stack.length) {
+    const v = stack.pop();
+    if (v && typeof v === 'object') {
+      const vals = Array.isArray(v) ? v : Object.values(v);
+      n += vals.length;
+      for (const x of vals) if (x && typeof x === 'object') stack.push(x);
+    }
+  }
+  return n;
+}
+
+function updateJsonNodeCount() {
   const el = document.getElementById('json-node-count');
   if (!el) return;
-  if (count != null) {
-    el.textContent = `${count} 个节点`;
-  } else if (currentCodeMode && currentCodeMode.lang === 'jsonl') {
-    el.textContent = `${jsonlEntries.length} 条 / ${jsonlTotalLines} 总计`;
-  } else if (currentCodeMode && (currentCodeMode.lang === 'json')) {
-    const tree = document.getElementById('json-tree-container');
-    const n = tree ? JSONTree.countVisibleNodes(tree) : 0;
-    el.textContent = n > 0 ? `${n} 个节点` : '';
+  const lang = currentCodeMode && currentCodeMode.lang;
+  if (lang === 'jsonl') {
+    if (jsonlFilterLines) {
+      el.textContent = `显示 ${jsonlEntries.length} 条，筛选出 ${jsonlTotalLines} 条（全部 ${jsonlCachedLines ? jsonlCachedLines.length : jsonlTotalLines} 条）`;
+    } else {
+      el.textContent = `显示 ${jsonlEntries.length} 条，共 ${jsonlTotalLines} 条`;
+    }
+  } else if (lang === 'json') {
+    if (jsonParseFailed) el.textContent = '无法解析';
+    else el.textContent = jsonNodeTotal != null ? `共 ${jsonNodeTotal} 项` : '';
   } else {
     el.textContent = '';
   }
 }
+
+// ── 工具栏按钮的显示规则 + 「想修改内容」提示条 ──
+const JSON_EDIT_HINT_KEY = 'markmate.hint.jsonEdit';
+function syncJsonToolbar() {
+  const lang = currentCodeMode && currentCodeMode.lang;
+  const isJsonl = lang === 'jsonl';
+  // 统计 / 筛选只对 JSONL 有意义；普通 JSON 隐藏
+  ['json-stats-toggle', 'json-filter-toggle', 'json-sep-stats'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.style.display = isJsonl ? '' : 'none';
+  });
+  // 对话视图只在内容能被识别为对话时出现
+  const chatBtn = document.querySelector('.json-view-btn[data-view="chat"]');
+  if (chatBtn) chatBtn.style.display = (isJsonl && jsonlFormat !== 'generic') ? '' : 'none';
+  // 提示条：树形视图 + 没点过 × 才出现
+  const hint = document.getElementById('json-edit-hint');
+  if (hint) {
+    let dismissed = false;
+    try { dismissed = localStorage.getItem(JSON_EDIT_HINT_KEY) === '1'; } catch (err) { dismissed = false; }
+    const show = !dismissed && currentJsonView === 'tree' && (lang === 'json' || lang === 'jsonl') && !jsonParseFailed;
+    hint.style.display = show ? '' : 'none';
+  }
+  layoutRawEditorTop();
+}
+// 原始（编辑文本）视图里，编辑区要让出「工具栏 + 报错条」的高度，否则报错条会盖住第 1 行
+function layoutRawEditorTop() {
+  const wrap = document.getElementById('code-editor-wrap');
+  const viewer = document.getElementById('json-viewer-wrap');
+  if (!wrap) return;
+  if (!viewer || viewer.style.display === 'none' || !viewer.classList.contains('raw-mode')) { wrap.style.top = ''; return; }
+  const tb = document.getElementById('json-viewer-toolbar');
+  const err = document.getElementById('json-error-bar');
+  let top = tb ? tb.offsetHeight : 36;
+  if (err && err.style.display !== 'none') top += err.offsetHeight;
+  wrap.style.top = top + 'px';
+}
+window.addEventListener('resize', () => { layoutRawEditorTop(); });
 
 function showJsonStats(entries, format) {
   const panel = document.getElementById('json-stats-panel');
@@ -2810,7 +3370,7 @@ async function exportJsonlResult() {
   const res = await window.markmate.saveTextAs(content, base + suffix + '.jsonl', 'jsonl');
   const statusEl = document.getElementById('json-filter-status');
   if (res && res.saved) {
-    showQuickToast(`已导出 ${lines.length} 条到 ${baseName(res.path)}`);
+    showQuickToast(`已另存 ${lines.length} 条到 ${baseName(res.path)}`);
   }
 }
 
@@ -2871,7 +3431,7 @@ function updateChatSaveBar() {
   if (discardBtn) discardBtn.style.display = (isChat && n > 0) ? '' : 'none';
   btn.disabled = n === 0;
   btn.textContent = n > 0 ? `💾 保存 (${n})` : '💾 保存';
-  btn.title = n > 0 ? `保存 ${n} 条标注修改到原文件` : '没有待保存的修改';
+  btn.title = n > 0 ? `把 ${n} 条修改保存到原文件` : '没有待保存的修改';
   // 保存并下一页：仅多页时显示；有改动→保存并翻页，无改动→纯翻页
   if (nextBtn) {
     const totalPages = Math.ceil(jsonlTotalLines / JSONL_PAGE_SIZE);
@@ -2882,12 +3442,13 @@ function updateChatSaveBar() {
     nextBtn.textContent = n > 0 ? `保存并下一页 ▶` : `下一页 ▶`;
     nextBtn.title = n > 0
       ? (hasNext ? `保存 ${n} 条并跳到下一页` : `保存 ${n} 条（已是最后一页）`)
-      : (hasNext ? '跳到下一页继续标注' : '已是最后一页');
+      : (hasNext ? '跳到下一页继续修改' : '已是最后一页');
   }
   // 让主进程知道有未保存内容，关窗时会触发确认（不走 autosave 链，避免 codeEditor 污染）
   window.markmate.setDirty(n > 0 || isDirty);
   const tab = getActiveTab();
   if (tab) tab.dirty = (n > 0) || isDirty;
+  refreshSaveStatus();
 }
 
 // 放弃所有对话视图未保存修改
@@ -2898,7 +3459,7 @@ function discardChatEdits() {
   loadJsonlPage(jsonlPage);
   switchJsonViewContent('chat');
   updateChatSaveBar();
-  showQuickToast('已放弃未保存的标注修改');
+  showQuickToast('已放弃还没保存的修改');
 }
 
 // 保存并跳到下一页：标注流水线常见操作，标完一页存盘后直接进入下一页继续。
@@ -2968,6 +3529,7 @@ async function saveChatEdits(opts = {}) {
     const remain = new Map();
     for (const [idx, e] of chatEdits.entries()) if (failedSet.has(idx)) remain.set(idx, e);
     chatEdits = remain;
+    if (remain.size === 0) { const st = getActiveTab(); if (st) st.savedAt = Date.now(); }
     // 如有筛选，命中行内容可能变了，重新跑一遍筛选保持一致
     if (jsonlFilterLines && jsonlFilter) { reapplyCurrentFilter(); }
     else { loadJsonlPage(jsonlPage); }
@@ -2981,7 +3543,7 @@ async function saveChatEdits(opts = {}) {
       showQuickToast(`✅ 已保存 ${okCount} 条 · 已到第 ${jsonlPage + 1} / ${totalPages} 页`);
     } else if (failed.length === 0) {
       const tail = advance ? '（已是最后一页）' : '';
-      showQuickToast(`✅ 已保存 ${okCount} 条标注${tail}`);
+      showQuickToast(`✅ 已保存 ${okCount} 条修改${tail}`);
     } else {
       showQuickToast(`⚠️ 已保存 ${okCount} 条，${failed.length} 条失败（已高亮）`);
       highlightFailedChatEntries(failedSet);
@@ -3029,7 +3591,6 @@ function loadCodeContent(value) {
   highlightCode();
 }
 
-if (typeof Prism !== 'undefined') Prism.manual = true;
 const PRISM_LANG_MAP = { json: 'json', jsonl: 'json', xml: 'markup', yaml: 'yaml', yml: 'yaml' };
 const PRISM_MAX_SIZE = 150 * 1024;  // 超过 150KB 不做 Prism 高亮（避免大文件卡死主线程）
 
@@ -3040,6 +3601,14 @@ function highlightCode() {
   if (!codeEl) return;
   const lang = PRISM_LANG_MAP[currentCodeMode.lang] || 'json';
   const raw = codeEditor.value;
+  if (typeof Prism === 'undefined') {
+    codeEl.className = '';
+    codeEl.textContent = raw;
+    ensurePrism().then(() => {
+      if (currentCodeMode && codeEditor && codeEditor.value === raw) highlightCode();
+    }).catch((err) => console.warn('[MarkMate:highlight]', err));
+    return;
+  }
   // 大文件跳过 Prism 高亮，直接纯文本（高亮对超大文件是 CPU 密集，会冻结 UI）
   if (raw.length > PRISM_MAX_SIZE) {
     codeEl.className = '';
@@ -3069,15 +3638,30 @@ if (codeEditor) {
   });
 }
 
+let jsonlCharCountCache = { lines: null, n: 0 };
 function updateStatsForCode() {
   if (!codeEditor) return;
   const v = codeEditor.value || '';
-  if (statusWords) statusWords.textContent = `${v.length} 字符`;
-  if (statusCursor) {
+  const lang = currentCodeMode && currentCodeMode.lang;
+  let total = v.length;
+  if (lang === 'jsonl' && jsonlCachedLines) {
+    // JSONL 分页：编辑框里只有当前页，字数按整个文件算
+    if (jsonlCharCountCache.lines !== jsonlCachedLines) {
+      let n = 0;
+      for (const l of jsonlCachedLines) n += l.length;
+      jsonlCharCountCache = { lines: jsonlCachedLines, n };
+    }
+    total = jsonlCharCountCache.n;
+  } else if (lang === 'json' && jsonRawTooBig) {
+    const t = getActiveTab();
+    total = t && typeof t.content === 'string' ? t.content.length : 0;
+  }
+  if (statusWords) statusWords.textContent = `${total} 字`;
+  if (updateCursorVisibility() && statusCursor) {
     const upto = v.slice(0, codeEditor.selectionStart);
     const line = upto.split('\n').length;
     const col = upto.length - upto.lastIndexOf('\n');
-    statusCursor.textContent = `行 ${line}, 列 ${col}`;
+    statusCursor.textContent = `第 ${line} 行，第 ${col} 列`;
   }
 }
 
@@ -3089,6 +3673,7 @@ if (codeEditor) {
     updateStatsForCode();
     scheduleHighlightCode();
     scheduleAutoSave();
+    scheduleJsonDiagnostics();
   });
   codeEditor.addEventListener('keyup', () => { if (currentCodeMode) updateStatsForCode(); });
   codeEditor.addEventListener('click', () => { if (currentCodeMode) updateStatsForCode(); });
@@ -3106,7 +3691,8 @@ if (codeEditor) {
   });
 }
 
-window.markmate.onRequestSave(async ({ saveAs }) => {
+// 保存（菜单 ⌘S / ⌘⇧S、状态栏「点这里处理」共用）
+async function performSave({ saveAs } = {}) {
   // 对话视图（JSONL）：codeEditor.value 是过期的当前页/上次 raw 文本，
   // 绝不能用它覆盖文件。改走对话标注的整文件回写逻辑。
   if (!saveAs && currentCodeMode && currentCodeMode.lang === 'jsonl' && currentJsonView === 'chat') {
@@ -3115,7 +3701,7 @@ window.markmate.onRequestSave(async ({ saveAs }) => {
       // 真实写盘结果：全部成功才算 saved（failed>0 表示有条目残留未写入）
       return { saved: !!(r && r.saved && r.failed === 0) };
     }
-    setAutoSaveStatus('没有待保存的标注修改');
+    showToast('没有需要保存的修改');
     return { saved: true };
   }
   // JSONL（tree/raw 等非 chat 视图）：codeEditor 仅含当前页，用它保存/另存为都会丢失其余页。
@@ -3124,18 +3710,18 @@ window.markmate.onRequestSave(async ({ saveAs }) => {
   // 分页局部视图「保存」：会覆盖原文件，仍保留确认（另存为写到新文件不需要此确认）。
   if (isPagedPartialView() && !saveAs && !isJsonlWithCache) {
     const ok = await window.markmate.confirmOverwrite(
-      `当前为多页 JSONL（共 ${jsonlTotalLines} 条），原始视图只显示第 ${jsonlPage + 1} 页。\n` +
+      `当前为多页 JSONL（共 ${jsonlTotalLines} 条），「编辑文本」里只显示了第 ${jsonlPage + 1} 页。\n` +
       `保存会用当前页内容覆盖整个文件，其余页数据将丢失。\n\n` +
-      `如需编辑大文件，建议用「另存为」导出当前页，或用专业编辑器处理。`
+      `如需编辑大文件，建议用「另存为」把这一页单独存成新文件，或用专业软件处理。`
     );
     if (!ok) {
-      setAutoSaveStatus('已取消保存');
+      showToast('已取消保存');
       return { saved: false, canceled: true };
     }
   }
   // 原始视图里的改动要先回写进行缓存，否则下面的 buildJsonlContentFromEdits 会把它丢掉
   if (isJsonlWithCache && !commitRawPageToCache()) {
-    setAutoSaveStatus('已取消保存');
+    showToast('已取消保存');
     return { saved: false, canceled: true };
   }
   // JSONL 用全量内容（含未保存编辑）；其余走编辑器当前内容（必须用 getContentForSave 去掉查找高亮）
@@ -3161,10 +3747,11 @@ window.markmate.onRequestSave(async ({ saveAs }) => {
       addRecentFile(res.path);
       if (sidebarTab === 'files') refreshFileList();
     }
-    setAutoSaveStatus('已保存 · ' + nowHM());
+    markSaved();
   }
   return res;
-});
+}
+window.markmate.onRequestSave((payload) => performSave(payload || {}));
 
 window.markmate.onRequestExport(async (kind) => { await runExport(kind); });
 window.markmate.onRevealAssetsDir(async () => { await window.markmate.revealAssetsDir(); });
@@ -3195,27 +3782,74 @@ function buildFullHtml(bodyHtml, vditorCss) {
   return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>${vditorCss}\n${baseCss}</style></head><body><div class="vditor-reset">${bodyHtml}</div></body></html>`;
 }
 
+const EXPORT_LABELS = { pdf: 'PDF', docx: 'Word', png: '长图', html: '网页' };
+// 导出结果统一处理：成功 → 「已导出到 …」+「在文件夹中显示」；取消 → 静默收起提示；失败 → 说明原因
+function reportExportResult(r, kind) {
+  const label = EXPORT_LABELS[kind] || kind;
+  if (r && (r.saved || r.path) && !r.canceled) {
+    if (r.path) {
+      const shown = String(r.path).replace(/^(\/Users\/[^/]+|\/home\/[^/]+|[a-zA-Z]:[\\/]Users[\\/][^\\/]+)/i, '~');
+      showToast(`已导出到 ${shown}`, {
+        actionText: isMac ? '在 Finder 中显示' : '在文件夹中显示',
+        duration: 9000,
+        error: false,
+        onAction: () => { if (window.markmate.revealFileInFinder) window.markmate.revealFileInFinder(r.path); },
+      });
+    } else {
+      showToast(`已导出${label}`);
+    }
+    return;
+  }
+  if (r && r.canceled) { hideToast(); return; }
+  // 没保存也没写明取消：多半是用户在保存窗口点了取消；主进程出错时会自己弹窗说明
+  hideToast();
+}
+
 async function runExport(kind) {
+  if (currentCodeMode) { showToast('只有 Markdown 文档可以导出成 PDF / Word 等格式'); return; }
   if (!vditor) return;
-  showQuickToast(`正在导出 ${kind.toUpperCase()}…`);
+  const label = EXPORT_LABELS[kind] || String(kind).toUpperCase();
+  showToast(`正在导出${label}，请稍候…`, { duration: 30000, error: false });
   try {
     const html = getRenderedHtml();
-    if (kind === 'pdf') { const r = await window.markmate.exportPdf(html); showQuickToast(r.saved ? `✅ 已导出 ${baseName(r.path)}` : ''); return; }
-    if (kind === 'html') { const r = await window.markmate.exportHtml(html); showQuickToast(r.saved ? `✅ 已导出 ${baseName(r.path)}` : ''); return; }
+    if (kind === 'pdf') { reportExportResult(await window.markmate.exportPdf(html), kind); return; }
+    if (kind === 'html') { reportExportResult(await window.markmate.exportHtml(html), kind); return; }
     const res = await window.markmate.getExportResources();
     const baseDir = res.baseDir || '';
     const absoluteHtml = absolutizeImgsInHtml(html, baseDir);
     if (kind === 'docx') {
-      if (typeof htmlDocx === 'undefined' || !htmlDocx.asBlob) { showQuickToast('❌ html-docx-js 未加载'); return; }
+      try { await ensureHtmlDocx(); } catch (err) { console.warn('[MarkMate:docx]', err); showToast('Word 导出组件加载失败，请重启软件后再试'); return; }
+      if (typeof htmlDocx === 'undefined' || !htmlDocx.asBlob) { showToast('Word 导出组件加载失败，请重启软件后再试'); return; }
       const full = buildFullHtml(absoluteHtml, res.vditorCss || '');
       const blob = htmlDocx.asBlob(full);
-      const r = await window.markmate.exportDocx(blob);
-      showQuickToast(r.saved ? `✅ 已导出 ${baseName(r.path)}` : '');
+      reportExportResult(await window.markmate.exportDocx(blob), kind);
       return;
     }
-    if (kind === 'png') { const r = await window.markmate.exportPng(2); showQuickToast(r.saved ? `✅ 已导出 ${baseName(r.path)}` : ''); return; }
-  } catch (err) { console.error('[export]', err); showQuickToast(`❌ 导出失败：${err.message || err}`); }
+    if (kind === 'png') { reportExportResult(await window.markmate.exportPng(2), kind); return; }
+  } catch (err) { console.error('[export]', err); showToast(`导出失败：${err.message || err}`); }
 }
+
+// 顶栏「导出 ▾」下拉
+(function setupExportMenu() {
+  const btn = document.getElementById('export-btn');
+  const menu = document.getElementById('export-menu');
+  if (!btn || !menu) return;
+  const close = () => { menu.classList.add('hidden'); btn.setAttribute('aria-expanded', 'false'); };
+  const open = () => { menu.classList.remove('hidden'); btn.setAttribute('aria-expanded', 'true'); };
+  btn.addEventListener('click', (e) => {
+    e.preventDefault(); e.stopPropagation();
+    if (menu.classList.contains('hidden')) open(); else close();
+  });
+  menu.addEventListener('click', (e) => {
+    const item = e.target.closest('button[data-kind]');
+    if (!item) return;
+    close();
+    runExport(item.dataset.kind);
+  });
+  document.addEventListener('click', (e) => { if (!menu.classList.contains('hidden') && !menu.contains(e.target) && e.target !== btn) close(); });
+  window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !menu.classList.contains('hidden')) close(); }, true);
+  window.addEventListener('blur', close);
+})();
 
 window.markmate.onToggleOutline(() => toggleOutline());
 window.markmate.onToggleSource(() => toggleSource());
@@ -3229,7 +3863,7 @@ window.markmate.onQuickOpen(() => showQuickOpen());
 window.markmate.onToggleFavorite(() => {
   if (!currentFilePath) return;
   const nowFav = toggleFavorite(currentFilePath, baseName(currentFilePath));
-  showQuickToast(nowFav ? '★ 已加入收藏' : '已取消收藏');
+  showQuickToast(nowFav ? '已加入左侧收藏夹' : '已取消收藏');
 });
 
 window.markmate.onConfirmClose(async () => {
@@ -3245,7 +3879,7 @@ window.markmate.onConfirmClose(async () => {
   if (hasChatEdits) {
     const act = getActiveTab();
     const label = act ? tabLabel(act) : '当前文件';
-    if (!dirtyNames.includes(label)) dirtyNames.push(label + '（对话标注）');
+    if (!dirtyNames.includes(label)) dirtyNames.push(label + '（对话修改）');
   }
   const action = await window.markmate.askCloseConfirm({ names: dirtyNames });
   if (action === 'cancel') { window.markmate.confirmCloseReply({ action: 'cancel' }); return; }
@@ -3270,9 +3904,9 @@ window.markmate.onConfirmClose(async () => {
     // 分页局部视图保护：仅当无全量缓存、codeEditor 仅含当前页时才会覆盖丢数据 → 确认
     if (isPagedPartialView() && currentJsonView === 'raw' && !isJsonlWithCache) {
       const ok = await window.markmate.confirmOverwrite(
-        `当前为多页 JSONL（共 ${jsonlTotalLines} 条），原始视图只显示第 ${jsonlPage + 1} 页。\n` +
+        `当前为多页 JSONL（共 ${jsonlTotalLines} 条），「编辑文本」里只显示了第 ${jsonlPage + 1} 页。\n` +
         `保存会用当前页内容覆盖整个文件，其余页数据将丢失。\n\n` +
-        `如需编辑大文件，建议用「另存为」导出当前页，或用专业编辑器处理。`
+        `如需编辑大文件，建议用「另存为」把这一页单独存成新文件，或用专业软件处理。`
       );
       if (!ok) { allSaved = false; break; }
     }
@@ -3392,13 +4026,19 @@ function hideQuickOpen() {
   if (qoOverlay) { qoOverlay.classList.add('hidden'); qoOverlay.style.display = ''; }
   if (qoInput) qoInput.value = '';
 }
-function renderQuickResults(query) {
-  const q = query.toLowerCase();
+let quickOpenItems = [];
+function buildQuickOpenItems(query) {
+  const q = (query || '').toLowerCase();
   const items = [];
   const favs = getFavorites().filter(f => !q || f.name.toLowerCase().includes(q) || f.path.toLowerCase().includes(q));
   if (favs.length) { items.push({ type: 'section', label: '收藏夹' }); favs.forEach(f => items.push({ type: 'fav', ...f })); }
   const recent = getRecentFiles().filter(f => !q || f.name.toLowerCase().includes(q) || f.path.toLowerCase().includes(q));
   if (recent.length) { items.push({ type: 'section', label: '最近打开' }); recent.forEach(f => items.push({ type: 'recent', ...f })); }
+  return items;
+}
+function renderQuickResults(query) {
+  const items = buildQuickOpenItems(query);
+  quickOpenItems = items;
   quickOpenIndex = 0;
   qoResults.innerHTML = '';
   if (!items.length) { qoResults.innerHTML = '<div class="qoi-empty">没有匹配的文件</div>'; return; }
@@ -3411,7 +4051,9 @@ function renderQuickResults(query) {
       // 但 replace 替换的是「第一处」出现：文件名恰好也是上级目录名的一部分时会截错位置。
       // home 缩写同时兼容 macOS（/Users/x）与 Windows（C:\Users\x）。
       const shortDir = dirName(item.path).replace(/^(\/Users\/[^/]+|\/home\/[^/]+|[a-zA-Z]:[\\/]Users[\\/][^\\/]+)/i, '~');
-      div.innerHTML = `<span class="qoi-name">${escapeHtml(item.name)}</span><span class="qoi-tag">${item.type === 'fav' ? '★' : ''}</span><span class="qoi-path">${escapeHtml(shortDir + (shortDir ? '/' : ''))}</span>`;
+      const pathText = shortDir + (shortDir ? '/' : '');
+      const tag = item.type === 'fav' ? '★' : '';
+      div.innerHTML = `<span class="qoi-name">${escapeHtml(item.name)}</span><span class="qoi-tag">${tag}</span><span class="qoi-path">${escapeHtml(pathText)}</span>`;
       div.addEventListener('click', () => openQuickItem(item));
       qoResults.appendChild(div);
     }
@@ -3422,7 +4064,11 @@ function highlightQuickItem() {
   const items = qoResults.querySelectorAll('.quick-open-item');
   items.forEach((el, i) => { el.classList.toggle('active', i === quickOpenIndex); });
 }
-function openQuickItem(item) { if (!item || item.type === 'section') return; hideQuickOpen(); window.markmate.openFileByPath(item.path); }
+function openQuickItem(item) {
+  if (!item || item.type === 'section') return;
+  hideQuickOpen();
+  window.markmate.openFileByPath(item.path);
+}
 qoInput.addEventListener('input', () => renderQuickResults(qoInput.value));
 qoInput.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') { hideQuickOpen(); return; }
@@ -3432,10 +4078,8 @@ qoInput.addEventListener('keydown', (e) => {
   else if (e.key === 'ArrowUp') { e.preventDefault(); quickOpenIndex = Math.max(quickOpenIndex - 1, 0); highlightQuickItem(); items[quickOpenIndex]?.scrollIntoView({ block: 'nearest' }); }
   else if (e.key === 'Enter') {
     e.preventDefault();
-    const allData = []; getFavorites().forEach(f => allData.push({ type: 'fav', ...f })); getRecentFiles().forEach(f => allData.push({ type: 'recent', ...f }));
-    const q = qoInput.value.toLowerCase();
-    const filtered = allData.filter(f => !q || f.name.toLowerCase().includes(q) || f.path.toLowerCase().includes(q));
-    if (filtered[quickOpenIndex]) openQuickItem(filtered[quickOpenIndex]);
+    const selectable = quickOpenItems.filter(item => item.type !== 'section');
+    if (selectable[quickOpenIndex]) openQuickItem(selectable[quickOpenIndex]);
   }
 });
 qoOverlay.addEventListener('click', (e) => { if (e.target === qoOverlay) hideQuickOpen(); });
@@ -3445,9 +4089,8 @@ window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && quickOpenA
 var themeToggleBtn = document.getElementById('theme-toggle');
 function updateThemeBtnTitle() {
   if (!themeToggleBtn) return;
-  const cur = { light:'☀️ 亮色', dark:'🌙 暗色', system:'💻 跟随系统' }[themeMode] || '';
-  const next = { light:'暗色', dark:'跟随系统', system:'亮色' }[themeMode] || '主题';
-  const tip = `当前：${cur} · 点击切到 ${next}（${modKey()}/）`;
+  const cur = THEME_MODE_NAMES[themeMode] || '';
+  const tip = `明暗模式（点击切换：浅色 → 深色 → 跟随系统）· 当前：${cur}`;
   themeToggleBtn.title = tip;
   themeToggleBtn.setAttribute('data-tip', tip);
 }
@@ -3458,7 +4101,7 @@ if (themeToggleBtn) {
 }
 let themeTipEl = null;
 function showThemeTip(anchor) {
-  const cur = { light:'☀️ 亮色', dark:'🌙 暗色', system:'💻 跟随系统（' + (systemDark.matches ? '暗' : '亮') + '色）' }[themeMode] || '';
+  const cur = { light:'浅色', dark:'深色', system:'跟随系统（现在是' + (systemDark.matches ? '深' : '浅') + '色）' }[themeMode] || '';
   if (!themeTipEl) { themeTipEl = document.createElement('div'); themeTipEl.id = 'mp-theme-tip'; document.body.appendChild(themeTipEl); }
   themeTipEl.textContent = '当前：' + cur;
   themeTipEl.classList.add('show');
@@ -3474,10 +4117,10 @@ const favBtn = document.getElementById('favorite-toggle');
 if (favBtn) {
   favBtn.addEventListener('click', (e) => {
     e.preventDefault();
-    if (!currentFilePath) { showQuickToast('请先打开一个文件'); return; }
+    if (!currentFilePath) { showQuickToast('先按 ' + modKey() + 'S 把文档保存成文件，才能收藏'); return; }
     const name = baseName(currentFilePath);
     const nowFav = toggleFavorite(currentFilePath, name);
-    showQuickToast(nowFav ? '★ 已加入收藏' : '已取消收藏');
+    showQuickToast(nowFav ? '已加入左侧收藏夹' : '已取消收藏');
     updateFavoriteBtn();
     if (sidebarTab === 'files') refreshFileList();
   });
@@ -3486,7 +4129,7 @@ window.addEventListener('keydown', (e) => { if ((e.metaKey || e.ctrlKey) && (e.k
 
 // 格式化
 async function formatCurrentCode() {
-  if (!currentCodeMode) { showQuickToast('当前文件不支持格式化'); return; }
+  if (!currentCodeMode) { showQuickToast('这个文件不需要整理缩进'); return; }
   const inTreeView = currentJsonView !== 'raw' &&
     (currentCodeMode.lang === 'json' || currentCodeMode.lang === 'jsonl');
 
@@ -3505,8 +4148,8 @@ async function formatCurrentCode() {
   const content = codeEditor.value || '';
   try {
     const r = await window.markmate.formatCode(content);
-    if (!r || !r.ok) { showQuickToast('❌ ' + (r && r.error || '格式化失败')); return; }
-    if (!r.changed) { showQuickToast('✓ 已是规范格式'); return; }
+    if (!r || !r.ok) { showQuickToast('整理缩进失败：' + (r && r.error || '请检查内容格式是否正确')); return; }
+    if (!r.changed) { showQuickToast('已经很整齐了，不用再整理'); return; }
     codeEditor.value = r.content;
     codeEditor.scrollTop = 0;
     codeEditor.selectionStart = codeEditor.selectionEnd = 0;
@@ -3521,8 +4164,8 @@ async function formatCurrentCode() {
       await initJsonView(r.content, targetView);
     }
 
-    showQuickToast('✅ 已格式化');
-  } catch (err) { showQuickToast('❌ 格式化失败：' + (err.message || err)); }
+    showQuickToast('已整理缩进');
+  } catch (err) { showQuickToast('整理缩进失败：' + (err.message || err)); }
 }
 const formatBtn = document.getElementById('format-code-btn');
 if (formatBtn) formatBtn.addEventListener('click', (e) => { e.preventDefault(); formatCurrentCode(); });
@@ -3560,32 +4203,151 @@ window.addEventListener('drop', (e) => {
 }, true);
 window.addEventListener('dragend', () => document.body.classList.remove('drag-over'), true);
 
+// ============ 后台窗口卸下编辑器 ============
+function suspendEditor() {
+  if (editorSuspended) return;
+  // 编辑器还在创建就拆，会把 tab 里的正文写成空串。等它就绪再拆。
+  if (!currentCodeMode && vditor && !vditorReady) {
+    const gen = suspendGen;
+    setTimeout(() => { if (gen === suspendGen) suspendEditor(); }, 400);
+    return;
+  }
+  if (autoSaveTimer) { clearTimeout(autoSaveTimer); autoSaveTimer = null; }
+  if (currentCodeMode || vditorReady) {
+    try { captureTabState(getActiveTab()); } catch (err) { console.warn('[MarkMate:suspend]', err); }
+  }
+  const tab = getActiveTab();
+  const snapshot = tab && typeof tab.content === 'string' ? tab.content : '';
+  if (isDirty && snapshot && !isPagedPartialView() && !jsonRawTooBig) {
+    window.markmate.autoSave(snapshot).then((res) => {
+      if (!res || !res.saved) return;
+      if (!editorSuspended || getActiveTab() !== tab) return;
+      if (tab.content !== snapshot) return;
+      lastSavedContent = snapshot;
+      tab.dirty = false;
+      isDirty = false;
+      window.markmate.setDirty(false);
+      renderTabBar();
+    }).catch(() => {});
+  }
+  editorSuspended = true;
+  if (vditor) {
+    try { vditor.destroy(); } catch (err) { console.warn('[MarkMate:suspend]', err); }
+    vditor = null;
+    vditorReady = false;
+  }
+  const el = document.getElementById('vditor');
+  if (!el) return;
+  if (currentCodeMode) { el.innerHTML = ''; return; }
+  const raw = tab && typeof tab.content === 'string' ? tab.content : '';
+  const shown = raw.length > 100000 ? raw.slice(0, 100000) + '\n\n… 后面的内容点一下窗口再排版' : raw;
+  el.innerHTML = '<div class="editor-paused">后台只留着文本，点一下这个窗口就恢复排版</div><pre class="editor-paused-preview"></pre>';
+  const pre = el.querySelector('.editor-paused-preview');
+  if (pre) pre.textContent = shown;
+}
+
+function resumeEditor() {
+  suspendGen++;
+  if (!editorSuspended) return;
+  editorSuspended = false;
+  if (currentCodeMode) return;
+  const tab = getActiveTab();
+  preserveDirtyOnce = !!(tab && tab.dirty);
+  loadContent(tab ? (tab.content || '') : (pendingValue || ''));
+}
+
+window.markmate.onEditorSuspend(() => { suspendEditor(); });
+window.markmate.onEditorResume(() => { resumeEditor(); });
+
 // ============ 启动 ============
-darkMode = computeDark();
-// 树形视图字符串阈值随窗口宽度自适应：监听 resize
-setupTreeResizeWatcher();
-// 创建初始 tab
-createTab(null, WELCOME, null);
-applyThemeMode(false);
-if (styleTheme && styleTheme !== 'default') {
-  document.body.setAttribute('data-style-theme', styleTheme);
-  const preset = STYLE_THEMES[styleTheme];
-  if (preset && preset.base && themeMode !== preset.base) {
-    themeMode = preset.base; darkMode = preset.base === 'dark';
-    applyEditorTheme();
-    if (vditor && vditorReady) vditor.setTheme(darkMode ? 'dark' : 'classic', darkMode ? 'dark' : 'light', darkMode ? 'native' : 'github');
-    window.markmate.setNativeTheme(themeMode);
+async function bootEditor() {
+  darkMode = computeDark();
+  // 树形视图字符串阈值随窗口宽度自适应：监听 resize
+  setupTreeResizeWatcher();
+  let pendingFile = false;
+  try {
+    const info = await window.markmate.startupInfo();
+    pendingFile = !!(info && info.pendingFile);
+  } catch (err) { console.warn('[MarkMate:boot]', err); }
+  // 马上要打开文件时，不要先把欢迎页排成所见即所得再拆掉。
+  if (!pendingFile) createTab(null, WELCOME, null);
+  applyThemeMode(false);
+  if (styleTheme && styleTheme !== 'default') {
+    document.body.setAttribute('data-style-theme', styleTheme);
+    const preset = STYLE_THEMES[styleTheme];
+    if (preset && preset.base && themeMode !== preset.base) {
+      themeMode = preset.base; darkMode = preset.base === 'dark';
+      applyEditorTheme();
+      if (vditor && vditorReady) vditor.setTheme(darkMode ? 'dark' : 'classic', darkMode ? 'dark' : 'light', darkMode ? 'native' : 'github');
+      window.markmate.setNativeTheme(themeMode);
+    }
+  }
+  markDirty(false);
+  bindJsonViewerEvents();
+  window.markmate.rendererReady();
+  if (pendingFile) {
+    const overlay = document.getElementById('loading-overlay');
+    if (overlay) overlay.classList.add('show');
+    bootFallbackTimer = setTimeout(() => {
+      bootFallbackTimer = null;
+      if (!tabs.length) createTab(null, WELCOME, null);
+      const waiting = document.getElementById('loading-overlay');
+      if (waiting) waiting.classList.remove('show');
+    }, 8000);
   }
 }
-markDirty(false);
-bindJsonViewerEvents();
-window.markmate.rendererReady();
+bootEditor();
 
 // ============ 版本升级（electron-updater 驱动）============
 let updateDownloaded = false;
 let updateDismissed = false;
 
+// 状态栏里的「小通知」区域：与保存状态分开，几秒后自动淡出
+let statusNoticeTimer = null;
+function showStatusNotice(text, opts) {
+  opts = opts || {};
+  const el = document.getElementById('status-notice');
+  if (!el) return;
+  clearTimeout(statusNoticeTimer);
+  el.textContent = '';
+  const span = document.createElement('span');
+  span.textContent = text;
+  el.appendChild(span);
+  if (opts.actionText && typeof opts.onAction === 'function') {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'status-notice-action';
+    b.textContent = opts.actionText;
+    b.addEventListener('click', () => { hideStatusNotice(); opts.onAction(); });
+    el.appendChild(b);
+  }
+  el.style.display = '';
+  el.classList.remove('fade');
+  void el.offsetWidth;
+  statusNoticeTimer = setTimeout(() => {
+    el.classList.add('fade');
+    statusNoticeTimer = setTimeout(() => { el.style.display = 'none'; el.classList.remove('fade'); }, 700);
+  }, opts.duration || 8000);
+}
+function hideStatusNotice() {
+  clearTimeout(statusNoticeTimer);
+  const el = document.getElementById('status-notice');
+  if (el) { el.style.display = 'none'; el.classList.remove('fade'); }
+}
+function retryCheckUpdate() {
+  try { const p = window.markmate.checkUpdate({ manual: true }); if (p && p.catch) p.catch(() => {}); } catch (err) { console.warn('[MarkMate:update]', err); }
+}
+
 window.markmate.onUpdateStatus((info) => {
+  info = info || {};
+  // 用户手动点「检查更新」：结果一律用提示条告知，并让之前被关掉的横幅重新出现
+  if (info.manual) {
+    updateDismissed = false;
+    if (info.status === 'checking') showToast('正在检查更新…', { error: false });
+    else if (info.status === 'up-to-date') showToast('已是最新版本，不用更新');
+    else if (info.status === 'available') showToast(`发现新版本 ${info.version || ''}`.trim(), { error: false });
+    else if (info.status === 'error') showToast(info.friendly || '检查更新失败，请稍后再试', { error: true });
+  }
   if (updateDismissed) return;
   const banner = document.getElementById('update-banner');
   const msgEl = document.getElementById('update-banner-msg');
@@ -3649,8 +4411,10 @@ window.markmate.onUpdateStatus((info) => {
       // 此前 error 和 up-to-date 共用一个空分支，于是"更新检查失败"和"已是最新"
       // 在用户端表现完全一致 —— 自动更新链路断了整整两个大版本都没人发现，
       // 因为所有人都以为自己已经是最新版。
-      // 现在把失败写进状态栏（不弹横幅，避免每次启动都打扰），至少可被察觉。
-      setAutoSaveStatus('更新检查失败（可稍后在菜单中重试）');
+      // 失败只在状态栏的独立「小通知」区显示（不占保存状态的位置，8 秒后淡出）；手动检查的失败已在上面用提示条说明。
+      if (!info.manual) {
+        showStatusNotice('暂时连不上更新服务器，不影响编辑', { actionText: '重试', onAction: retryCheckUpdate });
+      }
       console.warn('[MarkMate:update] 检查更新失败：', info && info.error);
       break;
   }
@@ -3665,6 +4429,7 @@ let findMatches = [];
 let findIndex = -1;
 let findHighlightMarks = [];
 let findScope = 'page';        // 'page' | 'all'（仅多页 JSONL 有意义）
+let findSelectionOffsets = null;  // 打开查找前，所见即所得里选中的文本区间
 let findGlobalMatches = [];    // 全部模式：[{lineIdx}]（按行，命中行）
 let findGlobalIdx = -1;
 const findBar = document.getElementById('find-bar');
@@ -3683,21 +4448,62 @@ function findIsPagedJsonl() {
     && jsonlCachedLines && jsonlTotalLines > JSONL_PAGE_SIZE);
 }
 
-function updateFindScopeUI() {
-  if (!findScopeWrap) return;
-  if (findIsPagedJsonl()) {
-    findScopeWrap.classList.remove('hidden');
-  } else {
-    findScopeWrap.classList.add('hidden');
-    findScope = 'page';  // 非分页文件强制本页
+function updateFindSelectionUI() {
+  const btn = document.getElementById('find-scope-selection');
+  const on = !!findSelectionOffsets;
+  if (btn) {
+    btn.classList.toggle('hidden', !on);
+    btn.classList.toggle('active', on);
   }
-  if (findScopePageBtn) findScopePageBtn.classList.toggle('active', findScope === 'page');
-  if (findScopeAllBtn) findScopeAllBtn.classList.toggle('active', findScope === 'all');
-  if (findInput) findInput.placeholder = (findScope === 'all') ? '在整个文件中搜索…' : '在当前页中搜索…';
+  if (!findInput) return;
+  if (on) findInput.placeholder = '在选区中搜索…';
+  else if (findScope === 'all') findInput.placeholder = '在整个文件中搜索…';
+  else findInput.placeholder = '在当前页中搜索…';
+}
+
+function updateFindScopeUI() {
+  if (findScopeWrap) {
+    if (findIsPagedJsonl()) {
+      findScopeWrap.classList.remove('hidden');
+    } else {
+      findScopeWrap.classList.add('hidden');
+      findScope = 'page';  // 非分页文件强制本页
+    }
+    if (findScopePageBtn) findScopePageBtn.classList.toggle('active', findScope === 'page');
+    if (findScopeAllBtn) findScopeAllBtn.classList.toggle('active', findScope === 'all');
+  }
+  updateFindSelectionUI();
+}
+
+function captureFindSelection() {
+  const root = document.querySelector('.vditor-wysiwyg');
+  const sel = document.getSelection();
+  if (!root || !sel || !sel.rangeCount) return null;
+  const range = sel.getRangeAt(0);
+  if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return null;
+  if (!Feel.selectionQualifies(range)) return null;
+  const rejectClasses = ['vditor-ir__marker', 'vditor-toolbar', 'vditor-wysiwyg__marker'];
+  return Feel.measureSelection(root, range, (n) => {
+    let p = n.parentElement;
+    while (p && p !== root) {
+      if (p.classList && rejectClasses.some(c => p.classList.contains(c))) return NodeFilter.FILTER_REJECT;
+      p = p.parentElement;
+    }
+    return n.nodeValue && n.nodeValue.length ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+  });
 }
 
 function showFind() {
   if (!findBar) return;
+  const sel = document.getSelection();
+  const range = sel && sel.rangeCount ? sel.getRangeAt(0) : null;
+  const collapsed = !range || range.collapsed;
+  // 先记下选区，再把焦点交给查找框，否则选区会被收起。
+  if (!(findActive && collapsed)) {
+    const offsets = captureFindSelection();
+    if (offsets) findSelectionOffsets = offsets;
+    else if (!findActive) findSelectionOffsets = null;
+  }
   findBar.classList.remove('hidden');
   findActive = true;
   updateFindScopeUI();
@@ -3709,6 +4515,7 @@ function hideFind() {
   clearFindHighlights();
   findMatches = []; findIndex = -1;
   findGlobalMatches = []; findGlobalIdx = -1;
+  findSelectionOffsets = null;
   if (findCount) findCount.textContent = '0/0';
 }
 function clearFindHighlights() {
@@ -3753,10 +4560,23 @@ function highlightInCurrentView(q) {
   });
   let n;
   while ((n = walker.nextNode())) textNodes.push(n);
+  let acc = 0;
   textNodes.forEach(tn => {
-    const text = tn.nodeValue; const tl = text.toLowerCase();
-    let from = 0; let idx; const segments = [];
-    while ((idx = tl.indexOf(lower, from)) !== -1) { segments.push([idx, idx + q.length]); from = idx + q.length; }
+    const text = tn.nodeValue;
+    const nodeStart = acc;
+    acc += text.length;
+    let segments;
+    if (findSelectionOffsets && !currentCodeMode) {
+      const localStart = findSelectionOffsets.start - nodeStart;
+      const localEnd = findSelectionOffsets.end - nodeStart;
+      if (localEnd <= 0 || localStart >= text.length) return;
+      segments = Feel.clipMatches(text, localStart, localEnd, lower);
+    } else {
+      const tl = text.toLowerCase();
+      segments = [];
+      let from = 0; let idx;
+      while ((idx = tl.indexOf(lower, from)) !== -1) { segments.push([idx, idx + q.length]); from = idx + q.length; }
+    }
     if (!segments.length) return;
     const frag = document.createDocumentFragment();
     let cur = 0;
@@ -3887,6 +4707,12 @@ function setFindScope(scope) {
 
 if (findScopePageBtn) findScopePageBtn.addEventListener('click', () => setFindScope('page'));
 if (findScopeAllBtn) findScopeAllBtn.addEventListener('click', () => setFindScope('all'));
+const findScopeSelectionBtn = document.getElementById('find-scope-selection');
+if (findScopeSelectionBtn) findScopeSelectionBtn.addEventListener('click', () => {
+  findSelectionOffsets = null;
+  updateFindSelectionUI();
+  performFind();
+});
 if (findInput) {
   let findDebounce = null;
   findInput.addEventListener('input', () => { if (findDebounce) clearTimeout(findDebounce); findDebounce = setTimeout(performFind, 120); });
@@ -3977,9 +4803,130 @@ let pendingDraft = null;
 if (draftRestoreBtn) draftRestoreBtn.addEventListener('click', () => {
   if (!pendingDraft) return;
   loadContent(pendingDraft.content); markDirty(true);
-  draftBanner.classList.add('hidden'); showQuickToast('已恢复未保存草稿');
+  draftBanner.classList.add('hidden'); showQuickToast('已恢复上次没保存的内容');
 });
+// 「以后再说」：只收起横幅，草稿文件原样保留，下次启动还会提醒
+const draftLaterBtn = document.getElementById('draft-later');
+if (draftLaterBtn) draftLaterBtn.addEventListener('click', () => { draftBanner.classList.add('hidden'); });
+// 「删除草稿」：永久删除，要再点一次确认，3 秒内不点就复原
+let draftDiscardArmed = false;
+let draftDiscardTimer = null;
+function resetDraftDiscardBtn() {
+  draftDiscardArmed = false;
+  clearTimeout(draftDiscardTimer);
+  if (draftDiscardBtn) { draftDiscardBtn.textContent = '删除草稿'; draftDiscardBtn.classList.remove('armed'); }
+}
 if (draftDiscardBtn) draftDiscardBtn.addEventListener('click', async () => {
+  if (!draftDiscardArmed) {
+    draftDiscardArmed = true;
+    draftDiscardBtn.textContent = '再点一次确认删除';
+    draftDiscardBtn.classList.add('armed');
+    draftDiscardTimer = setTimeout(resetDraftDiscardBtn, 3000);
+    return;
+  }
+  resetDraftDiscardBtn();
   if (pendingDraft && pendingDraft.path) await window.markmate.discardDraft(pendingDraft.path);
   pendingDraft = null; draftBanner.classList.add('hidden');
+  showQuickToast('草稿已删除');
 });
+
+// ============ 小白友好：帮助入口 / 缩放 / 保存状态点击 / 提示条 ============
+
+// ── 快捷键一览（帮助菜单）──
+function buildShortcutGroups() {
+  const m = modKey();
+  const ms = (k) => modShiftKey(k);
+  return [
+    { title: '文件', items: [
+      ['新建文档', m + 'N（或 ' + m + 'T）'], ['打开文件', m + 'O'], ['快速打开最近的文件', m + 'P'],
+      ['保存', m + 'S'], ['另存为', ms('S')], ['关闭当前标签页', m + 'W'], ['收藏当前文件', m + 'D'],
+    ] },
+    { title: '编辑', items: [
+      ['撤销', m + 'Z'], ['重做', isMac ? ms('Z') : 'Ctrl+Y'], ['粗体', m + 'B'], ['斜体', m + 'I'],
+      ['在本文中查找', m + 'F'], ['整理缩进（JSON、YAML 等数据文件）', formatShortcut()],
+    ] },
+    { title: '视图', items: [
+      ['显示 / 隐藏侧栏', m + '\\'], ['显示 / 隐藏 Markdown 原文', m + 'E'],
+      ['专注模式', ms('F')], ['打字机模式', ms('T')], ['切换浅色 / 深色', m + '/'], ['切换排版风格', ms('/')],
+      ['放大界面字号', m + '+'], ['缩小界面字号', m + '-'], ['恢复默认字号', m + '0'],
+    ] },
+    { title: '导出', items: [
+      ['导出为 PDF', ms('P')], ['导出为 Word / 长图 / 网页', '点右上角【导出】'],
+    ] },
+  ];
+}
+function showShortcuts() {
+  const overlay = document.getElementById('shortcuts-overlay');
+  const body = document.getElementById('shortcuts-body');
+  if (!overlay || !body) return;
+  body.innerHTML = buildShortcutGroups().map((g) =>
+    '<div class="sc-group"><div class="sc-title">' + escapeHtml(g.title) + '</div>' +
+    g.items.map(([name, key]) => '<div class="sc-row"><span class="sc-name">' + escapeHtml(name) + '</span><kbd>' + escapeHtml(key) + '</kbd></div>').join('') +
+    '</div>').join('');
+  overlay.classList.remove('hidden');
+  const closeBtn = document.getElementById('shortcuts-close');
+  if (closeBtn) closeBtn.focus();
+}
+function hideShortcuts() { const o = document.getElementById('shortcuts-overlay'); if (o) o.classList.add('hidden'); }
+(function setupShortcutsOverlay() {
+  const overlay = document.getElementById('shortcuts-overlay');
+  const closeBtn = document.getElementById('shortcuts-close');
+  if (closeBtn) closeBtn.addEventListener('click', hideShortcuts);
+  if (overlay) overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) hideShortcuts(); });
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && overlay && !overlay.classList.contains('hidden')) { e.preventDefault(); e.stopPropagation(); hideShortcuts(); }
+  }, true);
+})();
+if (window.markmate.onShowShortcuts) window.markmate.onShowShortcuts(() => showShortcuts());
+// 帮助菜单「重新打开欢迎页」：新开一个标签页放欢迎内容
+if (window.markmate.onShowWelcome) window.markmate.onShowWelcome(() => { createTab(null, WELCOME, null); });
+
+// ── 状态栏右侧：A− / 100% / A＋（调整界面字号）──
+(function setupZoomControls() {
+  if (!window.markmate.zoomBy) return;   // 主进程没提供缩放接口时不显示这组按钮
+  const wrap = document.getElementById('status-zoom');
+  const outBtn = document.getElementById('zoom-out-btn');
+  const inBtn = document.getElementById('zoom-in-btn');
+  const resetBtn = document.getElementById('zoom-reset-btn');
+  if (!wrap || !outBtn || !inBtn || !resetBtn) return;
+  wrap.style.display = '';
+  const show = (r) => { if (r && r.percent) resetBtn.textContent = Math.round(r.percent) + '%'; };
+  const act = (dir) => { try { Promise.resolve(window.markmate.zoomBy(dir)).then(show).catch(() => {}); } catch (err) { console.warn('[MarkMate:zoom]', err); } };
+  outBtn.addEventListener('click', () => act(-1));
+  inBtn.addEventListener('click', () => act(1));
+  resetBtn.addEventListener('click', () => act(0));
+  const refresh = () => { if (window.markmate.getZoom) { try { Promise.resolve(window.markmate.getZoom()).then(show).catch(() => {}); } catch (err) { /* ignore */ } } };
+  refresh();
+  // 用菜单或快捷键缩放时，窗口尺寸会变，借此刷新百分比
+  let zt = null;
+  window.addEventListener('resize', () => { clearTimeout(zt); zt = setTimeout(refresh, 250); });
+})();
+
+// ── 状态栏保存状态：点击打开历史版本 / 处理冲突 ──
+(function setupSaveStatusClick() {
+  const el = document.getElementById('status-autosave');
+  if (!el) return;
+  el.addEventListener('click', async () => {
+    if (saveStatusKind === 'conflict') {
+      const r = await performSave({ saveAs: false });
+      if (r && r.saved) showToast('已保存', { error: false });
+    } else if (saveStatusKind === 'ok' && currentFilePath) {
+      showVersions();
+    }
+  });
+})();
+
+// ── JSON 树形视图顶部「想修改内容？」提示条 ──
+(function setupJsonEditHint() {
+  const go = document.getElementById('json-edit-hint-go');
+  const close = document.getElementById('json-edit-hint-close');
+  if (go) go.addEventListener('click', () => { switchJsonView('raw'); });
+  if (close) close.addEventListener('click', () => {
+    try { localStorage.setItem(JSON_EDIT_HINT_KEY, '1'); } catch (err) { /* ignore */ }
+    syncJsonToolbar();
+  });
+})();
+
+// 启动后把专注 / 打字机 / 明暗 / 排版风格的初始状态告诉主进程，菜单勾选从一开始就是对的
+notifyModeState();
+notifyThemeState();

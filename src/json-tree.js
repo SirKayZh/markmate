@@ -18,8 +18,18 @@ const JSONTree = (() => {
   }
 
   function typeLabel(type) {
-    const labels = { string: 'string', number: 'number', boolean: 'boolean', null: 'null', array: 'array', object: 'object' };
+    // 界面上显示大白话；英文原词放在标签的 title（悬停提示）里
+    const labels = { string: '文字', number: '数字', boolean: '是否', null: '空', array: '列表', object: '对象' };
     return labels[type] || type;
+  }
+
+  // 悬停提示：英文原词 + 一句解释
+  function typeTitle(type) {
+    const tips = {
+      string: 'string：一段文字', number: 'number：一个数字', boolean: 'boolean：是 / 否（true 或 false）',
+      null: 'null：空值，表示这里没有内容', array: 'array：一组按顺序排列的内容', object: 'object：一组「名称: 内容」',
+    };
+    return tips[type] || type;
   }
 
   // 单个容器一次最多渲染的子节点数，超出用"加载更多"按钮分批（避免 5 万元素数组一次性建 DOM 冻结）
@@ -65,6 +75,7 @@ const JSONTree = (() => {
       const toggle = document.createElement('span');
       toggle.className = 'json-toggle ' + (startExpanded ? 'expanded' : '');
       toggle.innerHTML = startExpanded ? '▼' : '▶';
+      toggle.title = '折叠 / 展开';
       line.appendChild(toggle);
     } else {
       const spacer = document.createElement('span');
@@ -88,12 +99,14 @@ const JSONTree = (() => {
     if (type === TYPE.OBJECT) {
       const bracket = document.createElement('span');
       bracket.className = 'json-bracket';
-      bracket.textContent = '{ }   ' + Object.keys(val).length + ' 项';
+      bracket.title = 'object：一组「名称: 内容」';
+      bracket.textContent = '{ }   ' + '共 ' + Object.keys(val).length + ' 项';
       line.appendChild(bracket);
     } else if (type === TYPE.ARRAY) {
       const bracket = document.createElement('span');
       bracket.className = 'json-bracket';
-      bracket.textContent = '[ ]   ' + val.length + ' 项';
+      bracket.title = 'array：一组按顺序排列的内容';
+      bracket.textContent = '[ ]   ' + '共 ' + val.length + ' 项';
       line.appendChild(bracket);
     } else {
       // 叶节点值
@@ -108,7 +121,8 @@ const JSONTree = (() => {
         const full = String(val);
         const moreBtn = document.createElement('span');
         moreBtn.className = 'json-str-toggle';
-        moreBtn.textContent = `展开（${full.length} 字）`;
+        moreBtn.textContent = `展开全文（${full.length} 字）`;
+        moreBtn.title = '点击查看这段文字的全部内容';
         line.appendChild(moreBtn);
 
         pendingFullWrap = document.createElement('div');
@@ -123,11 +137,11 @@ const JSONTree = (() => {
           if (collapsed) {
             // 收起：恢复预览文本，并把该行滚回可见区域
             // （否则读完全文后滚动位置已跑远，收起来就一片空白）
-            moreBtn.textContent = `展开（${full.length} 字）`;
+            moreBtn.textContent = `展开全文（${full.length} 字）`;
             valEl.textContent = formatValue(val, type);
             line.scrollIntoView({ behavior: 'instant', block: 'nearest' });
           } else {
-            moreBtn.textContent = '收起';
+            moreBtn.textContent = '收起全文';
             valEl.textContent = '"…"';
           }
         });
@@ -138,6 +152,7 @@ const JSONTree = (() => {
     const tag = document.createElement('span');
     tag.className = 'json-type-tag json-tag-' + type;
     tag.textContent = typeLabel(type);
+    tag.title = typeTitle(type);
     line.appendChild(tag);
 
     wrapper.appendChild(line);
@@ -159,7 +174,7 @@ const JSONTree = (() => {
           const circular = document.createElement('div');
           circular.className = 'json-circular';
           circular.style.marginLeft = ((depth + 1) * 18) + 'px';
-          circular.textContent = '[Circular Reference]';
+          circular.textContent = '（这里指回了上层的内容，不再重复展开）';
           childrenWrap.appendChild(circular);
           return;
         }
@@ -189,7 +204,7 @@ const JSONTree = (() => {
             const more = document.createElement('div');
             more.className = 'json-more';
             more.style.marginLeft = ((depth + 1) * 18) + 'px';
-            more.textContent = `▾ 加载更多（已显示 ${rendered} / ${total}）`;
+            more.textContent = `▾ 再显示一批（已显示 ${rendered} / 共 ${total} 项）`;
             more.addEventListener('click', (e) => { e.stopPropagation(); renderBatch(); });
             childrenWrap.appendChild(more);
           }
