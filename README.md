@@ -7,7 +7,7 @@
 ![platform](https://img.shields.io/badge/platform-macOS%20|%20Windows%20|%20Linux-blue)
 ![electron](https://img.shields.io/badge/Electron-31-47848F?logo=electron)
 ![license](https://img.shields.io/badge/license-MIT-green)
-![release](https://img.shields.io/badge/release-v2.2.2-3b82f6)
+![release](https://img.shields.io/badge/release-v2.3.0-3b82f6)
 
 **English** · [简体中文](README.zh-CN.md) · [🌐 Documentation](https://sirkayzh.github.io/markmate)
 
@@ -149,17 +149,17 @@ MarkMate is built for the **modern AI workflow**. You're not just writing docs a
 Download from [Releases](https://github.com/SirKayZh/markmate/releases):
 
 **macOS:**
-- Apple Silicon (M1/M2/M3/M4…): `MarkMate-2.2.2-arm64.dmg`
-- Intel: `MarkMate-2.2.2-x64.dmg`
+- Apple Silicon (M1/M2/M3/M4…): `MarkMate-2.3.0-arm64.dmg`
+- Intel: `MarkMate-2.3.0-x64.dmg`
 
 **Windows:**
-- `MarkMate-2.2.2-x64-setup.exe` — NSIS installer (recommended)
-- `MarkMate-2.2.2-x64-portable.exe` — standalone, no install needed
+- `MarkMate-2.3.0-x64-setup.exe` — NSIS installer (recommended)
+- `MarkMate-2.3.0-x64-portable.exe` — standalone, no install needed
 
 **Linux:**
-- `MarkMate-2.2.2-x86_64.AppImage` — single file, no install needed (recommended). `chmod +x` and run it; if the system has no FUSE, run the matching `.run` instead
-- `MarkMate-2.2.2-x86_64.run` — for machines without `libfuse2`. It extracts the AppImage and starts it
-- `MarkMate-2.2.2-amd64.deb` — Debian / Ubuntu package; does not need FUSE
+- `MarkMate-2.3.0-x86_64.AppImage` — single file, no install needed (recommended). `chmod +x` and run it; if the system has no FUSE, run the matching `.run` instead
+- `MarkMate-2.3.0-x86_64.run` — for machines without `libfuse2`. It extracts the AppImage and starts it
+- `MarkMate-2.3.0-amd64.deb` — Debian / Ubuntu package; does not need FUSE
 
 > The app is **not code-signed / notarized** on any platform.
 >
